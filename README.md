@@ -92,6 +92,12 @@ Two things worth knowing beyond the table:
 Unchanged, and this is worth being precise about because it is the one part
 where an Android build could quietly become a liability.
 
+The Admin panel is the desktop one, roles included (see `../cdb/README.md`).
+Both builds speak `PROTOCOL_VERSION` in `src/net.rs` and have to be on the
+same number, so an APK from before a protocol change cannot talk to a newer
+desktop build - it is told the peer runs a different build rather than
+quietly misreading it.
+
 A plain build - which is what `make-apk.sh` produces - is **the ordinary
 client**: it can be appointed an administrator by the root and cannot
 appoint anyone. The Admin panel's code is in it, shut, exactly as on the
