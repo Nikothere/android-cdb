@@ -1,0 +1,621 @@
+import { Palette, LineEdit, Button, ScrollView } from "std-widgets.slint";
+import { Metrics, M3IconButton, AppPalette, AuthorMarks, Timeouts, Grants, Device } from "theme.slint";
+import { MessageRow } from "types.slint";
+
+// One chat line. Laid out by hand (instead of with a HorizontalLayout) so the
+// message body gets an explicit width: a layout would honour the text's
+// natural width and let a long message push the row sideways, while a fixed
+// width makes the text wrap and the row grow *downwards* instead.
+component ChatRow inherits Rectangle {
+    in property <MessageRow> msg;
+    in property <bool> hide-timestamp;
+    in property <length> available-width;
+
+    callback reply();
+    callback copy();
+    // "Mark author" with a colour picked from the sub-menu, and the entry
+    // that takes the mark off again. Both act on the author of this row.
+    callback mark-author(c: color);
+    callback clear-mark();
+    // Admin panel. Only ever reachable in the build that holds the admin key
+    // (see src/admin.rs): `is-admin` comes from Rust, and a client that sets
+    // it for itself still has nothing it can sign an order with.
+    in property <bool> is-admin;
+    // Whether this build holds the root key. Appointing and removing
+    // administrators is the root's alone - an administrator who could
+    // appoint one would make removing any of them pointless - so those two
+    // entries are not even drawn for anybody else.
+    in property <bool> is-root;
+    callback admin-delete();
+    callback admin-rename();
+    callback admin-recolor(c: color);
+    callback admin-timeout(seconds: int);
+    callback admin-untimeout();
+    callback admin-grant(seconds: int);
+    callback admin-revoke();
+
+    // Room for the marked-author stripe down the left edge, taken out of the
+    // row rather than drawn over the timestamp.
+    property <length> mark-gutter: root.msg.marked ? 6px : 0px;
+    property <length> gutter: root.mark-gutter
+        + (root.hide-timestamp ? 0px : ts.preferred-width + Metrics.gap-sm);
+    property <length> text-width: max(40px, root.available-width - root.gutter);
+    property <bool> has-quote: root.msg.quote != "";
+    // Height the quote line takes above the body, zero when there is none.
+    property <length> quote-height: root.has-quote ? quote.height : 0px;
+
+    width: root.available-width;
+    height: root.quote-height + body.height + 2 * Metrics.gap-xs;
+    // A line that pings the user is tinted, so it is not lost in a wall of
+    // text that scrolled past while they were looking elsewhere; an alert is
+    // tinted red for the same reason, and wins over a ping. A marked author
+    // tints the row too, but comes last: it is a standing label the stripe
+    // below already carries, while the other two are about this one line.
+    background: root.msg.is-alert
+        ? AppPalette.danger.with-alpha(0.16)
+        : (root.msg.mentions-me
+            ? AppPalette.ping.with-alpha(0.14)
+            : (root.msg.marked ? root.msg.mark-color.with-alpha(0.14) : transparent));
+    border-radius: Metrics.radius-sm;
+
+    // Right-click anywhere on the line - or, on a phone, hold a finger on
+    // it: Slint opens a ContextMenuArea on a long press there, so the Admin
+    // panel and everything else below is reachable without a mouse.
+    // Selecting the text works too, but a drag inside a scrolling list is
+    // fiddly and the selection goes as soon as the focus does - so copying
+    // a message is offered here, where it can't be missed.
+    ContextMenuArea {
+        width: 100%;
+        height: 100%;
+
+        Menu {
+            MenuItem {
+                title: "Reply";
+                // Nothing to reply to on a line the app wrote itself.
+                enabled: !root.msg.is-system;
+                activated => { root.reply(); }
+            }
+            MenuItem {
+                title: "Copy";
+                activated => { root.copy(); }
+            }
+            MenuSeparator { }
+            // A sub-menu rather than a flat list of colours: picking one is a
+            // second question, asked only once "Mark author" is chosen.
+            Menu {
+                title: "Mark author";
+                // There is nobody to mark on a line the app wrote itself.
+                enabled: !root.msg.is-system;
+                for choice in AuthorMarks.choices: MenuItem {
+                    title: choice.name;
+                    activated => { root.mark-author(choice.value); }
+                }
+                MenuSeparator { }
+                MenuItem {
+                    title: "Remove mark";
+                    enabled: root.msg.marked;
+                    activated => { root.clear-mark(); }
+                }
+            }
+            // Nothing below this point exists in an ordinary build.
+            if root.is-admin: MenuSeparator { }
+            if root.is-admin: Menu {
+                title: "Admin panel";
+                MenuItem {
+                    title: "Delete message";
+                    // A line the app wrote itself was never on the wire, so
+                    // there is no message for anyone else to delete.
+                    enabled: root.msg.mid != "";
+                    activated => { root.admin-delete(); }
+                }
+                MenuItem {
+                    title: "Change nickname...";
+                    enabled: root.msg.author-id != "";
+                    activated => { root.admin-rename(); }
+                }
+                Menu {
+                    title: "Nickname colour";
+                    enabled: root.msg.author-id != "";
+                    for choice in AuthorMarks.choices: MenuItem {
+                        title: choice.name;
+                        activated => { root.admin-recolor(choice.value); }
+                    }
+                }
+                Menu {
+                    title: "Timeout";
+                    enabled: root.msg.author-id != "";
+                    for choice in Timeouts.choices: MenuItem {
+                        title: choice.name;
+                        activated => { root.admin-timeout(choice.seconds); }
+                    }
+                }
+                MenuItem {
+                    title: "Remove timeout...";
+                    enabled: root.msg.author-id != "";
+                    activated => { root.admin-untimeout(); }
+                }
+                if root.is-root: MenuSeparator { }
+                if root.is-root: Menu {
+                    title: "Make administrator";
+                    enabled: root.msg.author-id != "";
+                    for choice in Grants.choices: MenuItem {
+                        title: choice.name;
+                        activated => { root.admin-grant(choice.seconds); }
+                    }
+                }
+                if root.is-root: MenuItem {
+                    title: "Remove administrator...";
+                    enabled: root.msg.author-id != "";
+                    activated => { root.admin-revoke(); }
+                }
+            }
+        }
+
+        // The marked author's colour, down the full height of the row: the
+        // tint behind the text is faint by necessity (the text has to stay
+        // readable on it), so the mark is carried here where it is plain.
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 3px;
+            height: 100%;
+            border-radius: 1.5px;
+            background: root.msg.mark-color;
+            visible: root.msg.marked;
+        }
+
+        ts := Text {
+            x: root.mark-gutter;
+            // Sits next to the message itself, not next to its quote.
+            y: Metrics.gap-xs + root.quote-height;
+            visible: !root.hide-timestamp;
+            text: root.msg.timestamp;
+            color: Palette.foreground.with-alpha(0.45);
+            font-size: root.msg.font-size * 0.72;
+            vertical-alignment: top;
+        }
+
+        // The quoted message, on one elided line: a reply has to show what
+        // it answers, but it must not cost more room than the reply itself.
+        quote := Rectangle {
+            x: root.gutter;
+            y: Metrics.gap-xs;
+            width: root.text-width;
+            height: quote-text.preferred-height;
+            visible: root.has-quote;
+
+            Rectangle {
+                width: 2px;
+                height: 100%;
+                x: 0px;
+                y: 0px;
+                border-radius: 1px;
+                background: Palette.accent-background.with-alpha(0.75);
+            }
+
+            quote-text := Text {
+                x: 2px + Metrics.gap-xs;
+                y: 0px;
+                width: parent.width - 2px - Metrics.gap-xs;
+                text: root.msg.quote;
+                color: Palette.foreground.with-alpha(0.5);
+                font-size: root.msg.font-size * 0.78;
+                wrap: no-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+            }
+        }
+
+        body := StyledText {
+            x: root.gutter;
+            y: Metrics.gap-xs + root.quote-height;
+            width: root.text-width;
+            text: root.msg.body;
+            default-color: Palette.foreground;
+            default-font-size: root.msg.font-size;
+            vertical-alignment: top;
+            selectable: true;
+        }
+    }
+}
+
+export component ChatTab inherits VerticalLayout {
+    in property <string> room;
+    // Whether the user is in a group at all. In none, there is nothing to
+    // send a message to and nothing to receive one from, so the message box
+    // is closed and the chat says why (the red line Rust pushes into it).
+    in property <bool> in-group;
+    in property <int> participant-count;
+    in property <[MessageRow]> messages;
+    in property <bool> hide-timestamps;
+    // Whether this build holds the admin key, which is the only thing that
+    // puts the Admin panel in a message's context menu.
+    in property <bool> is-admin;
+    // Whether this build holds the root key; only it may appoint anyone.
+    in property <bool> is-root;
+    in-out property <string> message-input;
+    // How much of the box is used up, and how much there is: counted in Rust
+    // (AppState::set_input_length), which refuses a longer message, so the
+    // number shown here and the one in the refusal are the same number.
+    in property <int> message-chars;
+    in property <int> message-char-limit;
+    in property <bool> ooc;
+    // The message the next send replies to, empty when not replying. Rust
+    // reads both back when the message goes out.
+    in-out property <string> reply-author;
+    in-out property <string> reply-text;
+    // The names offered for the "@" being typed, worked out in Rust from
+    // what is in the box and who is in the room (see
+    // AppState::update_mention_suggestions). Empty means nothing is offered.
+    in property <[string]> mention-candidates;
+    in-out property <int> mention-index;
+
+    callback send-message();
+    callback toggle-ooc();
+    callback copy-message(text: string);
+    // Put a colour on everything an author writes, or take it off again.
+    // Kept in Rust (AppState::author_marks), which is what re-tints the lines
+    // already in the chat and remembers the mark for the next launch.
+    callback mark-author(author: string, c: color);
+    callback unmark-author(author: string);
+    // The Admin panel's entries, each naming the message (and through it the
+    // person) they act on. Rust signs the order and puts it on the wire; the
+    // two that need something typed first open the dialog in app.slint.
+    callback admin-delete(mid: string);
+    callback admin-rename(author-id: string, author: string);
+    callback admin-recolor(author-id: string, author: string, c: color);
+    callback admin-timeout(author-id: string, author: string, seconds: int);
+    callback admin-untimeout(author-id: string, author: string);
+    callback admin-grant(author-id: string, author: string, seconds: int);
+    callback admin-revoke(author-id: string, author: string);
+    // Every keystroke in the message box, so the offer above can follow it.
+    callback input-edited(text: string);
+    callback mention-picked(index: int);
+    callback mention-cancelled();
+
+    property <bool> mention-open: root.mention-candidates.length > 0;
+    // Over the limit: the counter says so, and a send would be refused.
+    property <bool> over-limit: root.message-chars > root.message-char-limit;
+
+    // Whether the view is parked at the newest message. A couple of lines of
+    // slack, so "close enough to the bottom" counts as following the chat.
+    //
+    // Read from functions and change handlers only, never from a binding that
+    // decides a size: it is computed *from* the list's layout, so feeding it
+    // back into the layout is a binding loop the compiler rejects.
+    property <bool> at-bottom: -list.content-y >= list.content-height - list.visible-height - 24px;
+    // Set while a scroll to the bottom waits for the list's layout to catch
+    // up with the model (see note-incoming / apply-incoming).
+    property <bool> scroll-queued;
+    // A message arrived while the reader was somewhere further up.
+    property <bool> unread-below;
+    // ...and one of those messages pinged them.
+    property <bool> unread-mention;
+
+    changed at-bottom => {
+        if (root.at-bottom) {
+            root.caught-up();
+        }
+    }
+
+    // Back at the newest message: there is nothing left to catch up on.
+    function caught-up() {
+        root.unread-below = false;
+        root.unread-mention = false;
+    }
+
+    public function scroll-to-bottom() {
+        list.scroll-to-bottom();
+    }
+
+    // Called from Rust just *before* a row is appended, while the list still
+    // has the layout the reader is looking at: a reader who scrolled up to
+    // read something stays where they put the view, and is told there is
+    // something new below instead of being yanked down to it.
+    public function note-incoming(mention: bool) {
+        if (root.scroll-queued || root.at-bottom) {
+            root.scroll-queued = true;
+        } else {
+            root.unread-below = true;
+            root.unread-mention = root.unread-mention || mention;
+        }
+    }
+
+    // Called from Rust one frame later, once the appended row has a height.
+    public function apply-incoming() {
+        if (root.scroll-queued) {
+            root.scroll-queued = false;
+            root.caught-up();
+            list.scroll-to-bottom();
+        }
+    }
+
+    // What the user does themselves - sending a line, clearing the chat -
+    // always brings the newest line into view.
+    public function pin-bottom() {
+        root.scroll-queued = true;
+    }
+
+    public function focus-input() {
+        input.focus();
+    }
+
+    // Leaves typing mode: the message box stops holding the keyboard, so
+    // the next keystroke is not silently typed into a window the user is no
+    // longer looking at. Nothing is being typed any more, so nothing is
+    // being offered either.
+    public function release-input() {
+        root.mention-cancelled();
+        input.clear-focus();
+    }
+
+    // Puts a worked-out line (a mention completed, see
+    // AppState::apply_mention) in the box, with the cursor at `cursor`.
+    public function set-input(text: string, cursor: int) {
+        root.message-input = text;
+        input.set-selection-offsets(cursor, cursor);
+        input.focus();
+    }
+
+    public function cancel-reply() {
+        root.reply-author = "";
+        root.reply-text = "";
+    }
+
+    list := ScrollView {
+        vertical-stretch: 1;
+
+        public function scroll-to-bottom() {
+            self.content-y = -max(0px, self.content-height - self.visible-height);
+        }
+
+        // Scrolling back down by hand is the other way to catch up.
+        scrolled => {
+            if (root.at-bottom) {
+                root.caught-up();
+            }
+        }
+
+        VerticalLayout {
+            width: list.visible-width;
+            padding: Metrics.gap-sm;
+            alignment: start;
+            Text {
+                width: list.visible-width - 2 * Metrics.gap-sm;
+                // Participants are only a number worth showing once there is
+                // a group to have them in.
+                text: "Group: " + root.room
+                    + (root.in-group ? "  ·  Participants: " + root.participant-count : "");
+                color: Palette.foreground.with-alpha(0.65);
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            Rectangle { height: Metrics.gap-xs; }
+            for msg-row in root.messages: ChatRow {
+                msg: msg-row;
+                hide-timestamp: root.hide-timestamps;
+                available-width: list.visible-width - 2 * Metrics.gap-sm;
+                reply => {
+                    root.reply-author = msg-row.author;
+                    root.reply-text = msg-row.text;
+                    input.focus();
+                }
+                copy => {
+                    root.copy-message(msg-row.text);
+                }
+                mark-author(c) => {
+                    root.mark-author(msg-row.author, c);
+                }
+                clear-mark => {
+                    root.unmark-author(msg-row.author);
+                }
+                is-admin: root.is-admin;
+                admin-delete => {
+                    root.admin-delete(msg-row.mid);
+                }
+                admin-rename => {
+                    root.admin-rename(msg-row.author-id, msg-row.author);
+                }
+                admin-recolor(c) => {
+                    root.admin-recolor(msg-row.author-id, msg-row.author, c);
+                }
+                admin-timeout(s) => {
+                    root.admin-timeout(msg-row.author-id, msg-row.author, s);
+                }
+                admin-untimeout => {
+                    root.admin-untimeout(msg-row.author-id, msg-row.author);
+                }
+                is-root: root.is-root;
+                admin-grant(s) => {
+                    root.admin-grant(msg-row.author-id, msg-row.author, s);
+                }
+                admin-revoke => {
+                    root.admin-revoke(msg-row.author-id, msg-row.author);
+                }
+            }
+        }
+    }
+
+    // Shown while there is something to catch up on; scrolling back down
+    // (by hand or from here) is what takes it away again.
+    if root.unread-below: Rectangle {
+        height: Metrics.list-row;
+        background: root.unread-mention
+            ? AppPalette.ping.with-alpha(new-area.has-hover ? 0.55 : 0.32)
+            : Palette.accent-background.with-alpha(new-area.has-hover ? 0.5 : 0.28);
+        animate background { duration: 100ms; }
+
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.unread-mention ? "↓  New message mentioning you" : "↓  New messages";
+            color: Palette.foreground;
+            font-size: 11px;
+            font-weight: root.unread-mention ? 700 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        new-area := TouchArea {
+            clicked => {
+                root.caught-up();
+                list.scroll-to-bottom();
+            }
+        }
+    }
+
+    // The names "@" is offering, right above the box they go into. The one
+    // under `mention-index` is what Tab or Enter takes.
+    if root.mention-open: Rectangle {
+        height: suggestions.preferred-height;
+        background: Palette.alternate-background.with-alpha(0.95);
+
+        suggestions := VerticalLayout {
+            padding: 2px;
+
+            for nick[i] in root.mention-candidates: Rectangle {
+                height: Metrics.list-row;
+                border-radius: Metrics.radius-sm;
+                background: i == root.mention-index
+                    ? Palette.accent-background.with-alpha(0.45)
+                    : (pick.has-hover ? Palette.border.with-alpha(0.25) : transparent);
+
+                HorizontalLayout {
+                    padding-left: Metrics.gap-sm;
+                    padding-right: Metrics.gap-sm;
+                    alignment: start;
+                    Text {
+                        text: "@" + nick;
+                        color: Palette.foreground;
+                        font-size: Device.mobile ? 14px : 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                pick := TouchArea {
+                    clicked => { root.mention-picked(i); }
+                }
+            }
+        }
+    }
+
+    if root.reply-author != "": Rectangle {
+        height: Device.mobile ? 34px : 26px;
+        background: Palette.alternate-background.with-alpha(0.7);
+
+        HorizontalLayout {
+            padding-left: Metrics.gap-sm;
+            padding-right: Metrics.gap-xs;
+            padding-top: 3px;
+            padding-bottom: 3px;
+            spacing: Metrics.gap-sm;
+
+            Rectangle {
+                width: 2px;
+                border-radius: 1px;
+                background: Palette.accent-background.with-alpha(0.75);
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: "Replying to " + root.reply-author + ": " + root.reply-text;
+                color: Palette.foreground.with-alpha(0.7);
+                font-size: 11px;
+                vertical-alignment: center;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+
+            M3IconButton {
+                glyph: "×";
+                clicked => { root.cancel-reply(); }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: Metrics.gap-sm;
+        padding-right: Metrics.gap-sm;
+        padding-top: Metrics.gap-xs;
+        padding-bottom: Metrics.gap-xs;
+        spacing: Metrics.gap-sm;
+        min-height: Device.mobile ? 56px : 0px;
+
+        ooc-toggle := Rectangle {
+            width: Device.mobile ? 58px : 52px;
+            height: Device.mobile ? 40px : 28px;
+            border-radius: Metrics.radius-pill;
+            background: root.ooc ? AppPalette.ooc.with-alpha(0.25) : Palette.border.with-alpha(0.15);
+            Text {
+                text: root.ooc ? "OOC" : "IC";
+                color: root.ooc ? AppPalette.ooc : Palette.foreground;
+                font-weight: 700;
+                font-size: Device.mobile ? 13px : 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+            }
+            TouchArea {
+                clicked => { root.toggle-ooc(); }
+            }
+        }
+
+        input := LineEdit {
+            horizontal-stretch: 1;
+            enabled: root.in-group;
+            placeholder-text: root.in-group
+                ? (Device.mobile ? "Message" : "Click here to start typing")
+                : "Join a group in the Groups tab to start chatting";
+            text <=> root.message-input;
+            accepted => { root.send-message(); }
+            edited(text) => { root.input-edited(text); }
+
+            // While names are on offer, the keys that drive the list are the
+            // list's: taking them here is what stops Enter from sending a
+            // half-typed "@nik" and Tab from walking the focus away.
+            key-pressed(event) => {
+                if (!root.mention-open) {
+                    return EventResult.reject;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.mention-index = max(0, root.mention-index - 1);
+                    return EventResult.accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.mention-index = min(root.mention-candidates.length - 1, root.mention-index + 1);
+                    return EventResult.accept;
+                }
+                if (event.text == Key.Tab || event.text == Key.Return) {
+                    root.mention-picked(root.mention-index);
+                    return EventResult.accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.mention-cancelled();
+                    return EventResult.accept;
+                }
+                return EventResult.reject;
+            }
+        }
+
+        // "123 / 1000", beside the box rather than in the refusal alone: the
+        // limit is worth seeing while there is still room to stay under it.
+        // On a phone the row is too narrow for it, so it only appears once
+        // the count is worth watching.
+        if !Device.mobile || root.message-chars > root.message-char-limit / 2: Text {
+            min-width: Device.mobile ? 44px : 56px;
+            text: root.message-chars + " / " + root.message-char-limit;
+            color: root.over-limit ? AppPalette.danger : Palette.foreground.with-alpha(0.5);
+            font-size: 10.5px;
+            font-weight: root.over-limit ? 700 : 400;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        Button {
+            text: "Send";
+            primary: true;
+            enabled: root.in-group;
+            clicked => { root.send-message(); }
+        }
+    }
+}

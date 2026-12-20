@@ -1,0 +1,92 @@
+use std::path::Path;
+
+fn main() {
+    embed_admin_key();
+    compile_android_shims();
+    let config = slint_build::CompilerConfiguration::new().with_style("material".into());
+    slint_build::compile_with_config("ui/app.slint", config).expect("failed to compile Slint UI");
+}
+
+/// Compiles the one C function the Android build cannot do without.
+///
+/// See `src/libcxx_hash_memory_shim.c` for what it is and why: in short, the
+/// prebuilt Skia binaries call a libc++ function no released NDK has, and
+/// without it the app installs and then fails to load.
+///
+/// Linked as a plain object file rather than through a static library:
+/// an archive member is only pulled in if something already needs it, and
+/// whether that holds depends on the order rustc happens to pass the native
+/// libraries in. An object file is always linked, whatever the order.
+fn compile_android_shims() {
+    println!("cargo:rerun-if-changed=src/libcxx_hash_memory_shim.c");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+        return;
+    }
+    let objects = cc::Build::new()
+        .file("src/libcxx_hash_memory_shim.c")
+        .opt_level(2)
+        .compile_intermediates();
+    for object in objects {
+        println!("cargo:rustc-link-arg-cdylib={}", object.display());
+    }
+}
+
+/// Bakes the root's private key into the binary - but only when asked to,
+/// explicitly.
+///
+/// This is what the whole admin story rests on: root authority is in the
+/// build that holds the key and in no other, and a build without it cannot
+/// sign an order anybody else will obey (see `src/admin.rs`). Root authority
+/// also cannot be revoked, so a binary that carries the key by accident
+/// cannot be taken back - it has already made every one of its users the
+/// root, permanently.
+///
+/// That is not a hypothetical: it happened. An ordinary
+/// `cargo build --release --target x86_64-pc-windows-gnu` picked the key out
+/// of `admin_key.hex`, the resulting .exe went into a public release, and
+/// the only remedy was to generate a new root key and make every older
+/// build unable to speak the protocol.
+///
+/// So the default is now the safe one: a plain build is the ordinary client,
+/// whether or not `admin_key.hex` is sitting right there, and the key goes
+/// in only when `CDB_ROOT_BUILD=1` says it should. Forgetting that flag
+/// costs a rebuild; forgetting the old opt-out cost a root key.
+fn embed_admin_key() {
+    println!("cargo:rerun-if-changed=admin_key.hex");
+    println!("cargo:rerun-if-env-changed=CDB_ADMIN_SECRET_KEY");
+    println!("cargo:rerun-if-env-changed=CDB_ROOT_BUILD");
+
+    if std::env::var("CDB_ROOT_BUILD").as_deref() != Ok("1") {
+        if Path::new("admin_key.hex").exists() {
+            // Said out loud, so a root build that was meant to be one is not
+            // quietly shipped as a client either.
+            println!(
+                "cargo:warning=admin_key.hex is present but ignored: \
+                 set CDB_ROOT_BUILD=1 to build the root binary"
+            );
+        }
+        return;
+    }
+
+    // The environment wins, so a root build can be made from a key that
+    // never touches the working tree.
+    let from_env = std::env::var("CDB_ADMIN_SECRET_KEY").ok().filter(|k| !k.trim().is_empty());
+    let key = match from_env {
+        Some(key) => key,
+        None => match std::fs::read_to_string(Path::new("admin_key.hex")) {
+            Ok(key) => key,
+            Err(_) => panic!(
+                "CDB_ROOT_BUILD=1 was set but there is no key: put the root secret in \
+                 admin_key.hex or in CDB_ADMIN_SECRET_KEY"
+            ),
+        },
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        panic!("CDB_ROOT_BUILD=1 was set but the root key is empty");
+    }
+    if key.len() != 64 || !key.chars().all(|c| c.is_ascii_hexdigit()) {
+        panic!("admin_key.hex must hold a 32-byte ed25519 secret key as 64 hex characters");
+    }
+    println!("cargo:rustc-env=CDB_ADMIN_SECRET_KEY={key}");
+}

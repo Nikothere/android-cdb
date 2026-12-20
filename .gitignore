@@ -1,0 +1,8 @@
+target
+admin_key.hex
+cdb-admin
+cdb-client
+release
+# cargo-apk's own scratch space, and the APK it leaves beside it.
+*.apk
+*.idsig

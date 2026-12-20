@@ -1,0 +1,582 @@
+import { Palette, ScrollView, LineEdit, Button } from "std-widgets.slint";
+import { Metrics, M3IconButton, M3SegmentedItem, AppPalette, Device } from "theme.slint";
+import { MessageRow, PeerRow, GroupRow } from "types.slint";
+import { ChatTab } from "chat_tab.slint";
+import { GroupsTab } from "groups_tab.slint";
+import { SettingsTab } from "settings_tab.slint";
+
+export { MessageRow, PeerRow, GroupRow }
+// Set from Rust at startup; everything that differs between the phone and
+// the desktop reads it (see theme.slint).
+export { Device }
+
+export component AppWindow inherits Window {
+    title: "CDB";
+    // The desktop build draws its own title bar inside a frameless window,
+    // which is what makes it an overlay. On Android the activity is the
+    // window: there is no frame to leave off, nothing to keep above
+    // anything else, and nothing behind it to see through - so the window
+    // is an ordinary opaque one and the title bar below is left out.
+    no-frame: !Device.mobile;
+    // Plain user setting, applied once. (It used to be re-asserted on a timer
+    // to fight window managers that drop the hint; that also cancelled
+    // in-progress window moves, which broke dragging the title bar.)
+    in-out property <bool> always-on-top-setting: true;
+    always-on-top: Device.mobile ? false : always-on-top-setting;
+    background: Device.mobile ? Palette.background : transparent;
+    default-font-family: "Roboto";
+    min-width: 380px;
+    min-height: 200px;
+    preferred-width: 506px;
+    preferred-height: 242px;
+
+    // How much of the window the soft keyboard is covering.
+    //
+    // Measured as the overlap rather than taken as the keyboard's height:
+    // that way it is right whether or not the activity is resized when the
+    // keyboard comes up (see the note in Cargo.toml). Nothing moves on a
+    // desktop, where there is no such keyboard.
+    property <length> keyboard-inset:
+        (Device.mobile && root.virtual-keyboard-size.height > 0px)
+            ? max(0px, root.height - root.virtual-keyboard-position.y)
+            : 0px;
+
+    // The parts of the window something else is already drawing on: the
+    // status bar and the camera cutout at the top, the navigation bar (or
+    // the gesture handle) at the bottom, a cutout at the side in landscape.
+    //
+    // An Android window is the whole screen, system bars included, so
+    // without this the tab bar comes up underneath the clock and the
+    // message box underneath the navigation buttons. The two tinted
+    // backgrounds deliberately stay full-bleed - only the content is
+    // inset - so the bars sit on the app's own colour rather than on
+    // whatever is behind the window.
+    //
+    // Zero on a desktop, where the window manager owns the frame, so this
+    // needs no `Device.mobile` of its own.
+    property <length> inset-bottom:
+        max(root.safe-area-insets.bottom, root.keyboard-inset);
+
+    // --- state coming from / going to Rust ---
+    in-out property <float> overlay-opacity: 0.88;
+    in-out property <color> overlay-bg: #000000;
+    in-out property <int> active-tab: 0;
+    in-out property <bool> online: false;
+    in-out property <string> status-text: "CONNECTING...";
+    in-out property <bool> ooc: true;
+
+    in-out property <string> nickname: "Niko";
+    in-out property <color> nick-color: #64b4ff;
+
+    in-out property <float> message-text-size: 15;
+    in-out property <bool> hide-timestamps: false;
+    in-out property <bool> x11-overlay-mode: true;
+    in-out property <bool> dark-theme: true;
+
+    // The group the user is in, shown as "none" when they are in none (see
+    // AppState::set_room in src/main.rs).
+    in-out property <string> room: "none";
+    // Whether they are in one at all: what closes the message box and gates
+    // everything that needs a group to make sense.
+    in-out property <bool> in-group: false;
+    in-out property <int> participant-count: 1;
+    in-out property <[MessageRow]> messages: [];
+    in-out property <[PeerRow]> peers: [];
+    in-out property <[GroupRow]> groups: [];
+    // The groups starred in the Groups tab, in the order they were starred:
+    // the chat-tab strip under the main tabs is built from this, and is only
+    // there at all while something is in it.
+    in-out property <[GroupRow]> bookmarks: [];
+    in-out property <string> new-group-input;
+    in-out property <string> invite-ticket;
+    in-out property <string> connect-input;
+    in-out property <string> you-label: "You";
+
+    in-out property <string> peer-id: "initializing...";
+    in-out property <string> peer-seed;
+
+    // Whether this binary holds the admin key (see src/admin.rs). Set once
+    // at startup from Rust; nothing in the UI can turn it on.
+    in-out property <bool> is-admin: false;
+    // Whether it holds the root key, which is what may appoint and remove
+    // administrators. Always false in an appointed administrator's client.
+    in-out property <bool> is-root: false;
+    // The Admin panel's one dialog, for the orders that need something typed
+    // first: a new nickname, or the reason a timeout is given or lifted.
+    // Rust holds the order it belongs to and fills these in (see
+    // AppState::open_admin_dialog).
+    in-out property <bool> admin-dialog-open: false;
+    in-out property <string> admin-dialog-title;
+    in-out property <string> admin-dialog-hint;
+    in-out property <string> admin-dialog-placeholder;
+    in-out property <string> admin-dialog-confirm-text: "Apply";
+    in-out property <string> admin-dialog-input;
+
+    in-out property <string> hotkey-bind: "Alt+C";
+    in-out property <string> hotkey-status;
+
+    in-out property <string> message-input;
+    // Characters typed in the message box, and the most that may be: both
+    // filled in from Rust, which counts them (see AppState::set_input_length)
+    // and refuses a longer message.
+    in-out property <int> message-chars;
+    in-out property <int> message-char-limit: 1000;
+    // Set by the chat's context menu when the user picks "Reply", read back
+    // (and cleared) in Rust when the message goes out.
+    in-out property <string> reply-author;
+    in-out property <string> reply-text;
+    // The names the chat box is offering for the "@" being typed, filled in
+    // from Rust, and which of them is picked out.
+    in-out property <[string]> mention-candidates;
+    in-out property <int> mention-index;
+
+    callback send-message();
+    callback toggle-ooc();
+    callback add-group();
+    callback join-group(name: string);
+    // Leave the group the user is in, which puts them back in none.
+    callback leave-group();
+    // Drop a group from the user's own list (and leave it, if it is the one
+    // they are in).
+    callback remove-group(name: string);
+    // Star / unstar a group, which is what puts its tab in the strip below.
+    callback toggle-bookmark(name: string);
+    callback copy-invite();
+    callback connect-target();
+    callback nickname-edited(text: string);
+    callback nick-color-picked(c: color);
+    callback opacity-changed(v: float);
+    callback bg-color-picked(c: color);
+    callback text-size-changed(v: float);
+    callback hide-timestamps-toggled(v: bool);
+    callback always-on-top-toggled(v: bool);
+    callback x11-mode-toggled(v: bool);
+    callback dark-theme-toggled(v: bool);
+    callback copy-message(text: string);
+    callback mark-author(author: string, c: color);
+    callback unmark-author(author: string);
+    callback input-edited(text: string);
+    callback mention-picked(index: int);
+    callback mention-cancelled();
+    callback admin-delete(mid: string);
+    callback admin-rename(author-id: string, author: string);
+    callback admin-recolor(author-id: string, author: string, c: color);
+    callback admin-timeout(author-id: string, author: string, seconds: int);
+    callback admin-untimeout(author-id: string, author: string);
+    callback admin-grant(author-id: string, author: string, seconds: int);
+    callback admin-revoke(author-id: string, author: string);
+    callback admin-dialog-confirmed(text: string);
+    callback admin-dialog-cancelled();
+    callback copy-peer-id();
+    callback apply-seed();
+    callback random-seed();
+    callback hotkey-captured(text: string, ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool;
+    callback hotkey-cleared();
+    callback close-window();
+    callback minimize-window();
+
+    // The widget palette follows the system theme on its own, which some
+    // systems report wrongly (Windows in particular), leaving a light
+    // overlay on a dark desktop. Setting it explicitly takes that guess out
+    // of the picture.
+    function apply-theme() {
+        Palette.color-scheme = root.dark-theme ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        root.apply-theme();
+    }
+    changed dark-theme => {
+        root.apply-theme();
+    }
+
+    // The three steps of appending a chat line, called from Rust around the
+    // change to the model: see ChatTab for why whether to follow the newest
+    // message has to be decided before the row lands, and acted on a frame
+    // later.
+    public function chat-note-incoming(mention: bool) {
+        chat-tab.note-incoming(mention);
+    }
+    public function chat-apply-incoming() {
+        chat-tab.apply-incoming();
+    }
+    public function chat-pin-bottom() {
+        chat-tab.pin-bottom();
+    }
+
+    // Called from Rust once a picked name has been worked into the line
+    // being typed (see AppState::apply_mention).
+    public function set-chat-input(text: string, cursor: int) {
+        chat-tab.set-input(text, cursor);
+    }
+
+    // Called from Rust when the user's global hotkey fires, even if some
+    // other application (e.g. a browser) currently has focus: jumps to the
+    // Chat tab and puts the cursor in the message box, ready to type.
+    public function focus-chat-input() {
+        root.active-tab = 0;
+        chat-tab.focus-input();
+    }
+
+    // Called from Rust when the window stops being the active one, and
+    // after a message is sent.
+    public function release-chat-input() {
+        chat-tab.release-input();
+    }
+
+    function close-admin-dialog() {
+        root.admin-dialog-open = false;
+        root.admin-dialog-input = "";
+        root.admin-dialog-cancelled();
+    }
+
+    // Single root stack: plain Rectangles don't auto-layout their children,
+    // so the two background tints and the foreground layout simply overlap
+    // in z-order, giving the transparent-overlay look from the original app.
+    Rectangle {
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        // Base overlay tint: the user's chosen background color at the
+        // chosen opacity, independent of the Material surface underneath,
+        // so the "see-through overlay" look from the original app survives.
+        background: root.overlay-bg.with-alpha(root.overlay-opacity);
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Palette.background.with-alpha(0.72);
+    }
+
+    VerticalLayout {
+        width: 100%;
+        height: 100%;
+        // The message box lives at the bottom of this layout, so this is
+        // what keeps it - and the line being typed into it - above the soft
+        // keyboard, and above the navigation bar, instead of behind them.
+        padding-top: root.safe-area-insets.top;
+        padding-bottom: root.inset-bottom;
+        padding-left: root.safe-area-insets.left;
+        padding-right: root.safe-area-insets.right;
+        // --- custom title bar (no OS decorations) ---
+        //
+        // Nothing here means anything on a phone: an Android app is not
+        // dragged around, not minimised, and not closed from inside itself.
+        if !Device.mobile: Rectangle {
+            height: Metrics.title-bar-height;
+            background: Palette.alternate-background.with-alpha(0.9);
+
+            // Covers the whole bar; the window buttons sit above it in
+            // z-order and keep their own clicks.
+            move-area := WindowMoveArea {
+                width: 100%;
+                height: 100%;
+                Text {
+                    text: "CDB";
+                    color: Palette.foreground.with-alpha(0.85);
+                    font-size: 11.5px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: 100%;
+                    height: 100%;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                padding-right: Metrics.gap-xs;
+                spacing: Metrics.gap-xs;
+                M3IconButton { glyph: "–"; clicked => { root.minimize-window(); } }
+                M3IconButton { glyph: "×"; clicked => { root.close-window(); } }
+            }
+        }
+
+        // --- tab bar + IC/OOC + status ---
+        Rectangle {
+            height: Device.mobile ? 56px : 42px;
+            background: Palette.alternate-background.with-alpha(0.55);
+
+            HorizontalLayout {
+                padding: Metrics.gap-sm;
+                spacing: Metrics.gap-xs;
+
+                M3SegmentedItem { text: "Chat"; selected: root.active-tab == 0; clicked => { root.active-tab = 0; } }
+                M3SegmentedItem { text: "Groups"; selected: root.active-tab == 1; clicked => { root.active-tab = 1; } }
+                M3SegmentedItem { text: "Settings"; selected: root.active-tab == 2; clicked => { root.active-tab = 2; } }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                Text {
+                    text: (root.online ? "● " : "○ ") + root.status-text;
+                    color: root.online ? AppPalette.online : AppPalette.offline;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // --- starred groups, as a second row of tabs ---
+        //
+        // Switching group is the one thing the Groups tab was needed for on
+        // every turn, so the groups worth coming back to get a tab of their
+        // own here. Nothing is starred to begin with, and then the row is not
+        // there at all.
+        if root.bookmarks.length > 0: Rectangle {
+            // Taller than the tabs it holds: the ScrollView below keeps a
+            // strip at the bottom for the scrollbar track whether or not a
+            // bar is showing, and a tab drawn into it comes out clipped.
+            height: Metrics.tab-height + 18px;
+            background: Palette.alternate-background.with-alpha(0.35);
+
+            chat-tabs := ScrollView {
+                width: 100%;
+                height: 100%;
+                // One row that scrolls sideways when there are more starred
+                // groups than fit: the tabs keep their size instead of being
+                // squeezed down to nothing.
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
+
+                HorizontalLayout {
+                    padding-left: Metrics.gap-sm;
+                    padding-right: Metrics.gap-sm;
+                    padding-top: 3px;
+                    padding-bottom: 3px;
+                    spacing: Metrics.gap-xs;
+                    alignment: start;
+
+                    for b in root.bookmarks: M3SegmentedItem {
+                        text: b.name;
+                        selected: b.is-current;
+                        clicked => {
+                            // Already in it: the tab is just the way back to
+                            // the chat, so don't rejoin and wipe the room.
+                            if (!b.is-current) {
+                                root.join-group(b.name);
+                            }
+                            root.active-tab = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Palette.border.with-alpha(0.25); }
+
+        // --- tab content ---
+        Rectangle {
+            vertical-stretch: 1;
+
+            chat-tab := ChatTab {
+                visible: root.active-tab == 0;
+                width: 100%;
+                height: 100%;
+                room: root.room;
+                in-group: root.in-group;
+                participant-count: root.participant-count;
+                messages: root.messages;
+                hide-timestamps: root.hide-timestamps;
+                message-input <=> root.message-input;
+                message-chars: root.message-chars;
+                message-char-limit: root.message-char-limit;
+                ooc: root.ooc;
+                reply-author <=> root.reply-author;
+                reply-text <=> root.reply-text;
+                mention-candidates: root.mention-candidates;
+                mention-index <=> root.mention-index;
+                send-message => { root.send-message(); }
+                toggle-ooc => { root.toggle-ooc(); }
+                copy-message(t) => { root.copy-message(t); }
+                mark-author(a, c) => { root.mark-author(a, c); }
+                unmark-author(a) => { root.unmark-author(a); }
+                is-admin: root.is-admin;
+                admin-delete(mid) => { root.admin-delete(mid); }
+                admin-rename(id, a) => { root.admin-rename(id, a); }
+                admin-recolor(id, a, c) => { root.admin-recolor(id, a, c); }
+                admin-timeout(id, a, s) => { root.admin-timeout(id, a, s); }
+                admin-untimeout(id, a) => { root.admin-untimeout(id, a); }
+                is-root: root.is-root;
+                admin-grant(id, a, s) => { root.admin-grant(id, a, s); }
+                admin-revoke(id, a) => { root.admin-revoke(id, a); }
+                input-edited(t) => { root.input-edited(t); }
+                mention-picked(i) => { root.mention-picked(i); }
+                mention-cancelled => { root.mention-cancelled(); }
+            }
+
+            GroupsTab {
+                visible: root.active-tab == 1;
+                width: 100%;
+                height: 100%;
+                new-group-input <=> root.new-group-input;
+                groups: root.groups;
+                in-group: root.in-group;
+                invite-ticket: root.invite-ticket;
+                connect-input <=> root.connect-input;
+                you-label: root.you-label;
+                peers: root.peers;
+                add-group => { root.add-group(); }
+                join-group(name) => { root.join-group(name); }
+                leave-group => { root.leave-group(); }
+                remove-group(name) => { root.remove-group(name); }
+                toggle-bookmark(name) => { root.toggle-bookmark(name); }
+                copy-invite => { root.copy-invite(); }
+                connect => { root.connect-target(); }
+            }
+
+            SettingsTab {
+                visible: root.active-tab == 2;
+                width: 100%;
+                height: 100%;
+                nickname <=> root.nickname;
+                nick-color: root.nick-color;
+                opacity-pct: root.overlay-opacity;
+                bg-color: root.overlay-bg;
+                text-size: root.message-text-size;
+                hide-timestamps: root.hide-timestamps;
+                always-on-top: root.always-on-top-setting;
+                x11-overlay-mode: root.x11-overlay-mode;
+                dark-theme: root.dark-theme;
+                peer-id: root.peer-id;
+                peer-seed <=> root.peer-seed;
+                hotkey-bind: root.hotkey-bind;
+                hotkey-status: root.hotkey-status;
+                nickname-edited(t) => { root.nickname-edited(t); }
+                nick-color-picked(c) => { root.nick-color-picked(c); }
+                opacity-changed(v) => { root.opacity-changed(v); }
+                bg-color-picked(c) => { root.bg-color-picked(c); }
+                text-size-changed(v) => { root.text-size-changed(v); }
+                hide-timestamps-toggled(v) => { root.hide-timestamps-toggled(v); }
+                always-on-top-toggled(v) => { root.always-on-top-toggled(v); }
+                x11-mode-toggled(v) => { root.x11-mode-toggled(v); }
+                dark-theme-toggled(v) => { root.dark-theme-toggled(v); }
+                copy-peer-id => { root.copy-peer-id(); }
+                apply-seed => { root.apply-seed(); }
+                random-seed => { root.random-seed(); }
+                hotkey-captured(t, c, a, s, m) => { return root.hotkey-captured(t, c, a, s, m); }
+                hotkey-cleared => { root.hotkey-cleared(); }
+            }
+        }
+    }
+    }
+
+    // --- Admin panel dialog ---
+    //
+    // Over the whole window rather than inside the chat: it is asking a
+    // question that has to be answered before the order goes out, and the
+    // scrim is what says so. Only ever opened from Rust, which holds the
+    // order it belongs to.
+    if root.admin-dialog-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000.with-alpha(0.45);
+
+        // Swallows clicks on the scrim, so they cannot reach the chat
+        // underneath while the dialog is up.
+        TouchArea { }
+
+        Rectangle {
+            width: min(parent.width - 2 * Metrics.gap-lg, 340px);
+            height: card.preferred-height;
+            background: Palette.alternate-background;
+            border-radius: Metrics.radius-md;
+            border-width: 1px;
+            border-color: Palette.border.with-alpha(0.5);
+
+            card := VerticalLayout {
+                padding: Metrics.gap-md;
+                spacing: Metrics.gap-sm;
+
+                Text {
+                    text: root.admin-dialog-title;
+                    color: Palette.foreground;
+                    font-size: 13px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.admin-dialog-hint;
+                    color: Palette.foreground.with-alpha(0.65);
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+
+                admin-input := LineEdit {
+                    placeholder-text: root.admin-dialog-placeholder;
+                    text <=> root.admin-dialog-input;
+                    // The dialog is only ever put up because something has
+                    // to be typed into it, so it takes the keyboard as it
+                    // appears. Done here rather than from Rust: this element
+                    // only exists while the dialog is up, and nothing
+                    // outside the condition can reach it.
+                    init => { self.focus(); }
+                    accepted => {
+                        root.admin-dialog-open = false;
+                        root.admin-dialog-confirmed(root.admin-dialog-input);
+                        root.admin-dialog-input = "";
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Metrics.gap-sm;
+                    alignment: end;
+
+                    Button {
+                        text: "Cancel";
+                        clicked => { root.close-admin-dialog(); }
+                    }
+
+                    Button {
+                        text: root.admin-dialog-confirm-text;
+                        primary: true;
+                        clicked => {
+                            root.admin-dialog-open = false;
+                            root.admin-dialog-confirmed(root.admin-dialog-input);
+                            root.admin-dialog-input = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- best-effort manual resize grip (no OS decorations to drag) ---
+    resize-grip := Rectangle {
+        property <length> base-w;
+        property <length> base-h;
+
+        width: 14px;
+        height: 14px;
+        x: parent.width - self.width;
+        y: parent.height - self.height;
+
+        Path {
+            width: 100%;
+            height: 100%;
+            stroke: Palette.foreground.with-alpha(0.5);
+            stroke-width: 1.3px;
+            MoveTo { x: 2; y: 12; }
+            LineTo { x: 12; y: 2; }
+            MoveTo { x: 6; y: 12; }
+            LineTo { x: 12; y: 6; }
+            MoveTo { x: 10; y: 12; }
+            LineTo { x: 12; y: 10; }
+        }
+
+        grip-area := TouchArea {
+            mouse-cursor: nwse-resize;
+            changed pressed => {
+                if (self.pressed) {
+                    resize-grip.base-w = root.width;
+                    resize-grip.base-h = root.height;
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.width = max(root.min-width, resize-grip.base-w + self.mouse-x - self.pressed-x);
+                    root.height = max(root.min-height, resize-grip.base-h + self.mouse-y - self.pressed-y);
+                }
+            }
+        }
+    }
+}

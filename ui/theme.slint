@@ -1,0 +1,207 @@
+import { Palette } from "std-widgets.slint";
+import { MarkColor, TimeoutChoice, GrantChoice } from "types.slint";
+
+// Small set of extra semantic colors the Material "std-widgets" Palette
+// doesn't carry (it only exposes background/foreground/accent/border roles).
+// Values follow Material You's dark and light tonal conventions.
+export global AppPalette {
+    out property <color> online: Palette.color-scheme == ColorScheme.dark ? #8bd17c : #2e7d32;
+    out property <color> offline: Palette.color-scheme == ColorScheme.dark ? #f2c879 : #a06800;
+    out property <color> ooc: Palette.color-scheme == ColorScheme.dark ? #8ab4ff : #3760c9;
+    out property <color> danger: Palette.color-scheme == ColorScheme.dark ? #ffb4ab : #ba1a1a;
+    // The amber a "@nickname" naming the user is written in (see PING_COLOR
+    // in src/markdown.rs), used here for the tint on the row it sits on and
+    // for the "you were mentioned" bar.
+    out property <color> ping: Palette.color-scheme == ColorScheme.dark ? #ffc46b : #a35d00;
+}
+
+// The colours offered under the chat context menu's "Mark author" sub-menu.
+// Kept here, next to the rest of the palette, because the menu only carries
+// the colour the user picked: the names are what the sub-menu reads like, and
+// the values are what tints every row that author wrote.
+export global AuthorMarks {
+    out property <[MarkColor]> choices: [
+        { name: "Red", value: #e57373 },
+        { name: "Orange", value: #ffb74d },
+        { name: "Yellow", value: #ffd54f },
+        { name: "Green", value: #81c784 },
+        { name: "Teal", value: #4db6ac },
+        { name: "Cyan", value: #4dd0e1 },
+        { name: "Blue", value: #64b5f6 },
+        { name: "Indigo", value: #7986cb },
+        { name: "Purple", value: #ba68c8 },
+        { name: "Pink", value: #f06292 },
+        { name: "Brown", value: #a1887f },
+        { name: "Grey", value: #90a4ae },
+    ];
+}
+
+// The lengths the Admin panel offers a timeout in. "Until lifted" is zero
+// seconds, which is how Rust spells an open-ended one.
+export global Timeouts {
+    out property <[TimeoutChoice]> choices: [
+        { name: "1 minute", seconds: 60 },
+        { name: "5 minutes", seconds: 300 },
+        { name: "30 minutes", seconds: 1800 },
+        { name: "1 hour", seconds: 3600 },
+        { name: "5 hours", seconds: 18000 },
+        { name: "24 hours", seconds: 86400 },
+        { name: "Until lifted", seconds: 0 },
+    ];
+}
+
+// How long an appointment lasts, as the root is offered it. Short by
+// design: an appointment that is re-issued is one that can be ended by
+// simply not re-issuing it.
+export global Grants {
+    out property <[GrantChoice]> choices: [
+        { name: "1 day", seconds: 86400 },
+        { name: "7 days", seconds: 604800 },
+        { name: "30 days", seconds: 2592000 },
+        { name: "Until revoked", seconds: 0 },
+    ];
+}
+
+// Which kind of machine this build is running on, set once from Rust at
+// startup (`ui.global::<Device>().set_mobile(...)` in src/lib.rs).
+//
+// The UI is one codebase for the phone and the desktop, so the handful of
+// places where a finger needs more room than a mouse - or where a desktop
+// idea (window chrome, always-on-top, a global hotkey) has no meaning on a
+// phone - ask this rather than being forked into a second set of files.
+export global Device {
+    in-out property <bool> mobile: false;
+}
+
+export global Metrics {
+    out property <length> radius-sm: 8px;
+    out property <length> radius-md: 14px;
+    out property <length> radius-lg: 22px;
+    out property <length> radius-pill: 999px;
+    out property <length> gap-xs: 4px;
+    out property <length> gap-sm: 8px;
+    out property <length> gap-md: 14px;
+    out property <length> gap-lg: 20px;
+    out property <length> title-bar-height: 30px;
+
+    // Touch sizes. A finger needs roughly 44px to hit something reliably,
+    // where a mouse pointer is happy with half that; these are the three
+    // places that difference shows up.
+    out property <length> icon-button: Device.mobile ? 38px : 24px;
+    out property <length> tab-height: Device.mobile ? 40px : 28px;
+    out property <length> list-row: Device.mobile ? 34px : 22px;
+}
+
+// Borderless icon button, used for window chrome (close/minimize) and other
+// compact affordances std-widgets' Button isn't shaped for.
+export component M3IconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <color> glyph-color: Palette.foreground;
+    callback clicked();
+
+    width: Metrics.icon-button;
+    height: Metrics.icon-button;
+    border-radius: Metrics.radius-pill;
+    background: touch.pressed ? Palette.border.with-alpha(0.35) : touch.has-hover ? Palette.border.with-alpha(0.18) : transparent;
+    animate background { duration: 100ms; }
+
+    Text {
+        text: root.glyph;
+        color: root.glyph-color;
+        font-size: Device.mobile ? 16px : 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// Pill-shaped segmented item, used for the Chat / Groups / Settings switcher.
+export component M3SegmentedItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: Metrics.tab-height;
+    border-radius: Metrics.radius-pill;
+    background: selected ? Palette.accent-background : (touch.has-hover ? Palette.border.with-alpha(0.14) : transparent);
+    animate background { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: selected ? Palette.accent-foreground : Palette.foreground;
+            font-size: Device.mobile ? 14px : 12.5px;
+            font-weight: selected ? 700 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// A single round color swatch, used by ColorSwatchPicker below.
+component ColorSwatch inherits Rectangle {
+    in property <color> c;
+    in property <color> selected;
+    callback picked(c: color);
+
+    width: Device.mobile ? 30px : 20px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: root.c;
+    border-width: root.c == root.selected ? 2px : 1px;
+    border-color: root.c == root.selected ? Palette.accent-background : Palette.border.with-alpha(0.4);
+    TouchArea {
+        clicked => { root.picked(root.c); }
+    }
+}
+
+// A curated palette of Material-ish tonal swatches the user picks from for
+// their nickname/message/background colors, plus a ring on whichever
+// one (if any) matches the currently selected color. Spans from pure white
+// down to pure black (with a Material "dark surface" near-black in between)
+// so an actually-dark background/theme is reachable, not just mid-gray.
+export component ColorSwatchPicker inherits VerticalLayout {
+    in property <color> selected;
+    callback picked(c: color);
+
+    spacing: Metrics.gap-xs;
+    property <[color]> row1: [
+        #e57373, #f06292, #ba68c8, #9575cd, #7986cb, #64b5f6, #4dd0e1, #4db6ac,
+    ];
+    property <[color]> row2: [
+        #81c784, #aed581, #ffd54f, #ffb74d, #a1887f, #e0e0e0, #90a4ae, #ffffff,
+    ];
+    property <[color]> row3: [
+        #c62828, #ad1457, #6a1b9a, #4527a0, #283593, #1565c0, #00838f, #00695c,
+    ];
+    property <[color]> row4: [
+        #2e7d32, #558b2f, #f9a825, #ef6c00, #4e342e, #37474f, #121212, #000000,
+    ];
+
+    HorizontalLayout {
+        spacing: Metrics.gap-xs;
+        for sw in root.row1: ColorSwatch { c: sw; selected: root.selected; picked(cc) => { root.picked(cc); } }
+    }
+    HorizontalLayout {
+        spacing: Metrics.gap-xs;
+        for sw in root.row2: ColorSwatch { c: sw; selected: root.selected; picked(cc) => { root.picked(cc); } }
+    }
+    HorizontalLayout {
+        spacing: Metrics.gap-xs;
+        for sw in root.row3: ColorSwatch { c: sw; selected: root.selected; picked(cc) => { root.picked(cc); } }
+    }
+    HorizontalLayout {
+        spacing: Metrics.gap-xs;
+        for sw in root.row4: ColorSwatch { c: sw; selected: root.selected; picked(cc) => { root.picked(cc); } }
+    }
+}
+

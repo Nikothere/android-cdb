@@ -1,0 +1,178 @@
+[package]
+name = "p2p-chat"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+# The Android build is a `cdylib`: NativeActivity loads `libcdb.so` and calls
+# `android_main` in it (see `src/lib.rs`), so there is no `main` to run.
+# The `rlib` is what the desktop binary below links against, which is what
+# keeps a plain `cargo build`/`cargo test` on this machine working - the one
+# way to check the shared code without an emulator in the loop.
+[lib]
+# Named after the package rather than the app: cargo-apk looks for
+# `lib<package name>.so` in the target directory and writes that same name
+# into the manifest as `android.app.lib_name`, so a lib target called
+# anything else builds fine and is then not found.
+name = "p2p_chat"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+# Desktop build of the same UI, for development. Not built for Android.
+[[bin]]
+name = "p2p-chat"
+path = "src/main.rs"
+
+[build-dependencies]
+slint-build = "1.19"
+# Compiles src/libcxx_hash_memory_shim.c for Android (see build.rs).
+cc = "1"
+
+[dependencies]
+# GUI (Material You design; the backend is picked per platform - winit on the
+# desktop, android-activity on Android, see the target section below)
+slint = "1.19"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+
+# Error handling
+anyhow = "1"
+
+# Timestamps
+chrono = "0.4"
+
+
+# Internet P2P transport
+iroh = { version = "0.35", optional = true }
+iroh-base = { version = "0.35", optional = true }
+iroh-gossip = { version = "0.35", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
+data-encoding = { version = "2", optional = true }
+futures-lite = { version = "2", optional = true }
+# OS entropy for identity keys (see net::random_secret_key). Pinned to the
+# rand_core 0.6 line iroh's SecretKey::generate expects.
+rand = { version = "0.8", optional = true }
+# Domain-separated key derivation (see net::kdf)
+sha2 = { version = "0.10", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The Android backend (NativeActivity + Skia). Slint leaves winit and femtovg
+# out of the build on this target by itself.
+slint = { version = "1.19", features = ["backend-android-activity-06"] }
+# Everything Android only offers through Java: the clipboard, the soft
+# keyboard, the directory the config may be written to (see src/android.rs).
+jni = "0.21"
+# Panics and warnings go to logcat; there is no stderr to read on a phone.
+log = "0.4"
+android_logger = "0.14"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Clipboard. Android has no X11/Wayland/Win32 clipboard for arboard to talk
+# to - there it goes through ClipboardManager instead (src/android.rs).
+arboard = "3"
+# Key grab for Windows and X11 sessions (see src/keybind/grab.rs). A global
+# hotkey is a desktop idea to begin with: an Android app cannot grab keys
+# outside itself, and there is no "other window" to be raised above.
+global-hotkey = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+# Foreground-window handling, which is what actually brings the window up
+# when the bind fires (see src/winfocus/windows.rs).
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# KDE's global-shortcut service: the only mechanism that can grab keys
+# system-wide on a Wayland session (see src/keybind/kde.rs).
+#
+# Note that `target_os = "linux"` is false for Android, so neither this nor
+# x11rb is in the Android build at all.
+zbus = { version = "5", features = ["blocking-api"] }
+# Window activation and active-window tracking (see src/winfocus.rs).
+x11rb = "0.13"
+
+[features]
+default = ["internet"]
+internet = [
+    "dep:iroh",
+    "dep:iroh-base",
+    "dep:iroh-gossip",
+    "dep:tokio",
+    "dep:data-encoding",
+    "dep:futures-lite",
+    "dep:rand",
+    "dep:sha2",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[patch.crates-io]
+iroh-relay = { path = "vendor/iroh-relay-0.35.0" }
+iroh = { path = "vendor/iroh-0.35.0" }
+iroh-gossip = { path = "vendor/iroh-gossip-0.35.0" }
+
+# --- Android packaging (cargo-apk / cargo-apk2) ---
+#
+# The activity has to be a NativeActivity: that is the only kind the
+# "backend-android-activity-06" feature knows how to drive.
+[package.metadata.android]
+package = "dev.cdb.chat"
+apk_name = "cdb"
+# The launcher icon, compiled by aapt2 out of res/ (see
+# res/drawable/ic_launcher.xml).
+resources = "res"
+# arm64 only: every Android phone since about 2016 is arm64, and the Skia
+# renderer the Android backend draws with ships prebuilt binaries for this
+# target alone - `armv7-linux-androideabi` can be added here, but then Skia
+# itself is built from source, which takes the best part of an hour.
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+# Android 9. Not a taste: the dependency tree calls `getrandom`, which
+# bionic only exports from API 28 - on 26 or 27 the library would fail to
+# load, the same way it did when a libc++ symbol was missing. Checked
+# against the NDK's own stub libraries, which have no `getrandom` at 26 and
+# do have it at 28. Raise this and that check has to be redone.
+min_sdk_version = 28
+target_sdk_version = 34
+
+# The one permission the app genuinely needs: it is a peer-to-peer chat.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+# Lets iroh notice that the phone moved between Wi-Fi and mobile data
+# instead of sitting on a dead socket until something times out.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.ACCESS_NETWORK_STATE"
+
+[package.metadata.android.application]
+label = "CDB"
+icon = "@drawable/ic_launcher"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar"
+
+[package.metadata.android.application.activity]
+# Handled in-app rather than by being restarted: a NativeActivity that is
+# recreated on rotation loses the whole Slint window with it.
+config_changes = "orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|uiMode|navigation"
+launch_mode = "singleTop"
+exported = true
+
+# Note what is deliberately *not* here: `window_soft_input_mode`. cargo-apk
+# understands only the handful of activity attributes above, and silently
+# drops anything else - so asking for `adjustResize` here would look like it
+# worked and change nothing. The soft keyboard is dealt with in the UI
+# instead: the window reports the rectangle the keyboard covers, and the
+# layout leaves that much room at the bottom (`keyboard-inset` in
+# ui/app.slint), which comes to the same thing and does not depend on the
+# packaging tool.
