@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Builds the APK that is safe to publish, and refuses to hand over one that
-# carries the root key.
+# Builds the APK that is safe to publish, signs it so the updater will accept
+# it, and refuses to hand over one that carries the root key.
 #
 # The same rule as make-release.sh on the desktop, and for the same reason:
 # a plain build used to pick the root secret out of admin_key.hex, one such
@@ -10,6 +10,19 @@
 # build. The key is opt-in at build time now (see build.rs); this script is
 # the second lock, and it looks inside the APK rather than trusting the
 # build.
+#
+# The same key is what makes the updater possible: every client installs an
+# APK the root signed and nothing else (see src/update.rs), so the APK is
+# published together with the cdb.apk.sig beside it. Signing needs a root
+# build - this crate's desktop binary built with CDB_ROOT_BUILD=1, or the
+# desktop app's own cdb-admin, which holds the same key - so point CDB_SIGNER
+# at one.
+#
+# Note what the two signatures are for. The root signature is checked by the
+# app before it hands anything to the installer. The APK signing key below is
+# checked by Android, which refuses an update signed by a different one than
+# the installed app - so whichever keystore signed the APK people already
+# have is the one every later release has to use.
 #
 # Usage:  nix-shell shell-android.nix --run ./make-apk.sh
 #         nix-shell shell-android.nix --run './make-apk.sh --debug'
@@ -56,8 +69,16 @@ fi
 
 # The root's public key belongs in every build. Its private half is the
 # 64-hex secret, and that is what must never leave this machine.
+# The key normally lives only beside the desktop app, so look there too:
+# with no key to compare against, the check below could not refuse anything.
+keyfile="admin_key.hex"
+[ -f "$keyfile" ] || keyfile="../cdb/admin_key.hex"
 secret=""
-[ -f admin_key.hex ] && secret="$(tr -d '[:space:]' < admin_key.hex)"
+if [ -f "$keyfile" ]; then
+    secret="$(tr -d '[:space:]' < "$keyfile")"
+else
+    echo "WARNING: no admin_key.hex here or in ../cdb - cannot check for the root key." >&2
+fi
 
 # CDB_ROOT_BUILD is unset rather than set to 0: build.rs embeds the key for
 # exactly "1", so the only safe spelling is "not in the environment at all".
@@ -88,7 +109,8 @@ if [ ${#libs[@]} -eq 0 ]; then
 fi
 
 for lib in "${libs[@]}"; do
-    if [ -n "$secret" ] && strings "$lib" | grep -qF "$secret"; then
+    # Not `strings | grep -q`: under pipefail that reads a match as a miss.
+    if [ -n "$secret" ] && grep -aqF -- "$secret" "$lib"; then
         echo "REFUSING: $apk carries the root private key (in ${lib#$work/})." >&2
         echo "Nothing was copied to release/." >&2
         exit 1
@@ -105,7 +127,44 @@ mkdir -p release
 cp "$apk" "release/cdb.apk"
 echo
 echo "ok: release/cdb.apk (no root key, architectures: $(ls "$work/lib" | tr '\n' ' '))"
+
+# The signature every client checks before it will offer this APK to the
+# installer. A release published without one can still be installed by hand,
+# and the updater will say so rather than fetching it.
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+signer="${CDB_SIGNER:-./cdb-admin}"
+# The desktop app's root build holds the same key and signs the same way, so
+# it is the obvious fallback when this directory has no root build of its own.
+[ -x "$signer" ] || signer="../cdb/cdb-admin"
+
+# Whether that signer is one that can sign at all. A root build from before
+# the updater existed does not know --sign-release and would simply open its
+# window, so it is asked what it is first - with the display taken out of its
+# environment, so a build that insists on a window fails instead of putting
+# one on the screen.
+signer_version=""
+if [ -x "$signer" ]; then
+    signer_version="$(env -u DISPLAY -u WAYLAND_DISPLAY timeout 20 "$signer" --version 2>/dev/null | awk '{print $2}')"
+fi
+
+rm -f release/cdb.apk.sig
+if [ -n "$signer_version" ]; then
+    "$signer" --sign-release release/cdb.apk "$version"
+    # And the check a client makes, run here. It is the same compiled-in
+    # public key on both sides, so this says the bytes and the version line
+    # up - not that a second, independent build agrees.
+    "$signer" --verify-release release/cdb.apk "$version"
+else
+    echo "WARNING: $signer cannot sign (missing, or a build from before" >&2
+    echo "         --sign-release existed), so release/cdb.apk is unsigned." >&2
+    echo "         Clients will refuse to update to it and will say why." >&2
+    echo "         Build one:  CDB_ROOT_BUILD=1 nix-shell shell.nix --run 'cargo build --release'" >&2
+    echo "         then:       cp target/release/p2p-chat cdb-admin" >&2
+fi
+
 echo
 echo "Install it with:  adb install -r release/cdb.apk"
+echo "Publish release/cdb.apk together with release/cdb.apk.sig, under the tag"
+echo "$version (or ${version%.0}), keeping both names."
 echo "A release APK is signed with the debug key, which is fine for sideloading"
 echo "and not enough for Google Play - sign it yourself (apksigner) for that."

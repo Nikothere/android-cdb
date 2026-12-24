@@ -71,6 +71,7 @@ and nothing else. `cargo test` runs the whole suite here too.
 | Staying connected | As long as the window is open | Android stops the app a while after it goes into the background, and the group sees you leave. Opening it again rejoins everything you were in |
 | Screen edges | The window manager owns the frame | The window is the whole screen, status bar and navigation bar included, so the layout insets itself by `safe-area-insets` (and by the soft keyboard on top of that) |
 | Oldest version supported | Whatever the libraries allow | Android 9 (API 28). Not a taste - see the `min_sdk_version` note in `Cargo.toml` |
+| Updating itself | Renames the new build over the running one | Hands the checked APK to `PackageInstaller`; the system asks, and only accepts an APK signed with the same app key (see [Updating itself](#updating-itself)) |
 
 Two things worth knowing beyond the table:
 
@@ -86,6 +87,89 @@ Two things worth knowing beyond the table:
   keyboard itself (`keyboard-inset` in `ui/app.slint`) rather than relying on
   `windowSoftInputMode`, which the packaging tool cannot set - see the note
   in `Cargo.toml`.
+
+## Updating itself
+
+The Settings tab has an **Updates** section: which build this is, a **Check
+now** button, and three switches. With *Check for updates at startup* on —
+the default — the app asks the
+[releases page](https://github.com/Nikothere/android-cdb/releases) for the
+newest build five seconds after launch and again every six hours, and says in
+the chat what it found. **Install** fetches it; *Download them without
+asking* does that by itself — over whatever connection the phone has, mobile
+data included, which is why that switch is off until somebody turns it on.
+
+**Only an APK the root signed is ever offered to the installer.** Every
+release carries a detached signature beside it (`cdb.apk.sig`), made with the
+root key over the version and over every byte of the file, and the app checks
+it against the public key compiled into itself (`ROOT_PUBLIC_KEY_HEX`) before
+anything is handed on. So the download is not what is trusted: a file served
+by another account, from another host, or swapped out on the way is either
+the root's or thrown away unopened. A release published **without** a
+signature cannot be installed this way at all — the app says so and offers
+the link.
+
+### Two signatures, and neither replaces the other
+
+| Signature | Checked by | What it says |
+| --- | --- | --- |
+| Root signature (`cdb.apk.sig`) | This app, before the install | The release is the one the root published |
+| APK signing key | Android, during the install | The update is from whoever made the app that is installed |
+
+Android refuses an update signed with a different APK key from the installed
+app's, with `INSTALL_FAILED_UPDATE_INCOMPATIBLE` — **whichever keystore
+signed the APK people already have has to sign every release after it.**
+`make-apk.sh` uses the Android debug keystore from `~/.android` unless
+`CARGO_APK_RELEASE_KEYSTORE` says otherwise, so keep that file: losing it
+means nobody can update, only uninstall and install again (which loses their
+Peer ID with the app's private storage).
+
+### What installing looks like
+
+An app cannot replace its own APK — installing is the system's job. The
+checked bytes go straight into a `PackageInstaller` session, never to a file,
+and Android then puts up its own confirmation. If the user agrees, the system
+replaces CDB and reopens it; if they refuse, nothing has changed. Which they
+chose never comes back to the app: hearing it would need a
+`BroadcastReceiver`, which means Java inside the APK, and this one has none.
+So the app says "Android is asking you" and stops there, which is the honest
+description of what has happened.
+
+Before any of that, Android has to have been told to let CDB install apps at
+all (`REQUEST_INSTALL_PACKAGES` only buys the right to ask). The app checks
+that **before** the download rather than after twelve megabytes of mobile
+data, and when it is off the Settings section offers **Allow CDB to install
+apps**, which opens the system page for it.
+
+What it cannot do is make a release *appear*: GitHub can serve an old
+"latest", or nothing at all, and a client cannot tell that apart from "there
+is nothing newer". The signature says a file is the root's, not that it is
+the most recent thing the root signed.
+
+### Publishing a release the updater will accept
+
+```sh
+nix-shell shell-android.nix --run ./make-apk.sh
+```
+
+The script signs `release/cdb.apk` with a root build and verifies the result.
+Signing needs the root key, so it needs a root build: `CDB_SIGNER`, or
+`./cdb-admin`, or `../cdb/cdb-admin` — the desktop app's root build holds the
+same key and signs the same way. Without one the script says so loudly rather
+than quietly publishing something nobody can install.
+
+Three things have to line up:
+
+1. **The version in `Cargo.toml` is what a build calls itself**, and what the
+   signature is made out to. Bump it for every release.
+2. **The tag has to name that version.** `1.2`, `1.2.0` and `v1.2.0` are all
+   read the same way.
+3. **The asset has to be called `cdb.apk`** (or `cdb-aarch64.apk`, which the
+   updater prefers if it is there), with `cdb.apk.sig` beside it.
+
+The desktop build of this folder also answers `--version`, `--check-update`,
+`--sign-release` and `--verify-release`, which is how the signing is done and
+checked by hand.
 
 ## Administrators
 
@@ -119,15 +203,14 @@ from the desktop binary needs no root build on the phone at all.
 `make-apk.sh` refuses to copy an APK whose native library contains the root
 secret, the same way `../cdb/make-release.sh` refuses a desktop binary that
 does.
-Note that it reads the key out of `admin_key.hex` to know what to look for,
-and that file is deliberately **not** in this copy of the repository: with no
-`admin_key.hex` here, the check can still see a second 64-hex string and warn,
-but only the copy next to the key can be certain. Build anything you intend
-to publish in the directory that has it.
+To know what to look for it reads `admin_key.hex`, which is deliberately
+**not** in this copy of the repository, so it falls back to
+`../cdb/admin_key.hex`. With neither there, it warns that it cannot check:
+do not publish an APK built that way.
 
 ## Wire compatibility
 
-Protocol version 5, as in `src/net.rs`, byte for byte the same as the desktop
+Protocol version 7, as in `src/net.rs`, byte for byte the same as the desktop
 build. A peer on another version is told the build differs rather than being
 quietly misread, so everyone in a group has to be on the same version - which
 includes the phones.

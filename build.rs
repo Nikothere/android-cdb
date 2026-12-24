@@ -1,6 +1,7 @@
 use std::path::Path;
 
 fn main() {
+    record_target();
     embed_admin_key();
     compile_android_shims();
     let config = slint_build::CompilerConfiguration::new().with_style("material".into());
@@ -90,3 +91,16 @@ fn embed_admin_key() {
     }
     println!("cargo:rustc-env=CDB_ADMIN_SECRET_KEY={key}");
 }
+
+/// Records which platform this binary was built for, so the updater can ask
+/// GitHub for the asset that matches it (see `update::asset_names`).
+///
+/// `TARGET` is only set while the build script runs, which is why it is
+/// turned into a compiled-in string here rather than read at startup: the
+/// APK is cross-compiled on a PC, and what matters is the phone it is built
+/// for, not the machine it is built on.
+fn record_target() {
+    let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".into());
+    println!("cargo:rustc-env=CDB_TARGET={target}");
+}
+

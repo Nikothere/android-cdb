@@ -1,6 +1,6 @@
 [package]
 name = "p2p-chat"
-version = "0.1.0"
+version = "1.2.0"
 edition = "2024"
 build = "build.rs"
 
@@ -57,6 +57,18 @@ futures-lite = { version = "2", optional = true }
 rand = { version = "0.8", optional = true }
 # Domain-separated key derivation (see net::kdf)
 sha2 = { version = "0.10", optional = true }
+
+# Asking GitHub whether there is a newer build, and fetching it (see
+# src/update.rs). Blocking rather than async on purpose: the check runs on a
+# thread of its own and has nothing to do with the network task's runtime.
+# rustls only - the same TLS stack iroh's relay client already uses, so this
+# adds no second one, and no dependency on the system trust store, which is
+# Java-side on Android.
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The Android backend (NativeActivity + Skia). Slint leaves winit and femtovg
@@ -155,6 +167,14 @@ name = "android.permission.INTERNET"
 # instead of sitting on a dead socket until something times out.
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_NETWORK_STATE"
+
+# What the updater needs to hand a downloaded APK to the system installer
+# (see `android::install_apk`). It does not install anything by itself: the
+# permission only buys the right to ask, and Android still shows its own
+# confirmation, which the user has to agree to. Without it the app can
+# still check for updates and say where the release is.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.REQUEST_INSTALL_PACKAGES"
 
 [package.metadata.android.application]
 label = "CDB"

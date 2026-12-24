@@ -116,6 +116,23 @@ export component AppWindow inherits Window {
     in-out property <string> admin-dialog-confirm-text: "Apply";
     in-out property <string> admin-dialog-input;
 
+    // --- Updates (see src/update.rs) ---
+    //
+    // What this build calls itself, and where the updater has got to. All of
+    // it is written from Rust; the UI only reads it and offers the buttons
+    // that act on it.
+    in-out property <string> app-version;
+    in-out property <string> update-status;
+    in-out property <bool> update-busy: false;
+    in-out property <bool> update-available: false;
+    in-out property <bool> update-ready: false;
+    in-out property <bool> update-restartable: false;
+    in-out property <bool> update-blocked: false;
+    in-out property <string> update-version;
+    in-out property <bool> auto-update-check: true;
+    in-out property <bool> auto-update-install: false;
+    in-out property <bool> update-prerelease: false;
+
     in-out property <string> hotkey-bind: "Alt+C";
     in-out property <string> hotkey-status;
 
@@ -177,6 +194,16 @@ export component AppWindow inherits Window {
     callback random-seed();
     callback hotkey-captured(text: string, ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool;
     callback hotkey-cleared();
+    // The updater: ask GitHub, fetch and install the new build, and (on the
+    // desktop) restart into it. Each one hands off to a thread in Rust.
+    callback check-update();
+    callback install-update();
+    callback restart-now();
+    callback allow-installs();
+    callback copy-release-link();
+    callback auto-update-check-toggled(v: bool);
+    callback auto-update-install-toggled(v: bool);
+    callback update-prerelease-toggled(v: bool);
     callback close-window();
     callback minimize-window();
 
@@ -461,6 +488,25 @@ export component AppWindow inherits Window {
                 random-seed => { root.random-seed(); }
                 hotkey-captured(t, c, a, s, m) => { return root.hotkey-captured(t, c, a, s, m); }
                 hotkey-cleared => { root.hotkey-cleared(); }
+                app-version: root.app-version;
+                update-status: root.update-status;
+                update-busy: root.update-busy;
+                update-available: root.update-available;
+                update-ready: root.update-ready;
+                update-restartable: root.update-restartable;
+                update-blocked: root.update-blocked;
+                update-version: root.update-version;
+                auto-update-check: root.auto-update-check;
+                auto-update-install: root.auto-update-install;
+                update-prerelease: root.update-prerelease;
+                check-update => { root.check-update(); }
+                install-update => { root.install-update(); }
+                restart-now => { root.restart-now(); }
+                allow-installs => { root.allow-installs(); }
+                copy-release-link => { root.copy-release-link(); }
+                auto-update-check-toggled(v) => { root.auto-update-check-toggled(v); }
+                auto-update-install-toggled(v) => { root.auto-update-install-toggled(v); }
+                update-prerelease-toggled(v) => { root.update-prerelease-toggled(v); }
             }
         }
     }
