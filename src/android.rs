@@ -153,12 +153,14 @@ pub fn hide_soft_keyboard() {
 pub fn can_install_packages() -> anyhow::Result<()> {
     match package_installs_allowed() {
         Ok(true) => Ok(()),
-        Ok(false) => anyhow::bail!(
+        Ok(false) => bail_tr!(
             "Android has not been told to let CDB install apps. Turn on \
              \"Install unknown apps\" for CDB in Settings, or install the \
-             new version by hand."
+             new version by hand.",
+                "Android не разрешает CDB устанавливать приложения. Включите для CDB «Установку неизвестных приложений» в настройках или установите новую версию вручную."
         ),
-        Err(err) => anyhow::bail!("could not ask Android about installing: {err}"),
+        Err(err) => bail_tr!("could not ask Android about installing: {err}",
+            "не удалось узнать у Android про установку: {err}"),
     }
 }
 
@@ -192,12 +194,12 @@ fn package_installs_allowed() -> Result<bool, jni::errors::Error> {
 /// session.commit(PendingIntent.getBroadcast(...).getIntentSender());
 /// ```
 ///
-/// `commit` is where it leaves our hands: Android puts up its own
-/// confirmation, and if the user agrees it replaces the app and stops this
-/// process. Nothing comes back here either way - telling the result apart
-/// would need a `BroadcastReceiver`, which means Java inside the APK, and
-/// this one has none. So the caller says "Android is asking you" and stops
-/// there, which is also the honest description of what has happened.
+/// `commit` does not put up the confirmation by itself: it reports back that
+/// one is needed, to a `BroadcastReceiver` - which means Java inside the APK,
+/// and this one has none. So the system's confirmation for this session is
+/// opened from here instead (see [`confirm_install`]). If the user agrees,
+/// the system replaces the app and stops this process; what they answered
+/// never comes back here either way.
 ///
 /// The APK still has to be signed with the same APK signing key as the
 /// installed app or the system refuses it. That is a different signature
@@ -207,11 +209,11 @@ fn package_installs_allowed() -> Result<bool, jni::errors::Error> {
 /// The bytes are never written to a file: they go straight into the install
 /// session, so an update that is interrupted leaves nothing behind.
 pub fn install_apk(apk: &[u8]) -> anyhow::Result<()> {
-    hand_to_installer(apk).map_err(|err| {
+    hand_to_installer(apk).and_then(confirm_install).map_err(|err| {
         // The exception, if there was one, has already been written to
         // logcat by `with_activity`; what is left is something to show on
         // the screen of a phone with no logcat attached to it.
-        anyhow::anyhow!("Android refused the install: {err}")
+        anyhow::anyhow!(tr!("Android refused the install: {err}", "Android отказал в установке: {err}"))
     })
 }
 
@@ -231,7 +233,93 @@ const FLAG_UPDATE_CURRENT: i32 = 0x0800_0000;
 /// flag, and passing it would be asking for `IllegalArgumentException`.
 const FLAG_MUTABLE: i32 = 0x0200_0000;
 
-fn hand_to_installer(apk: &[u8]) -> Result<(), jni::errors::Error> {
+/// Opens the system's own "do you want to update this app?" for a session
+/// that has been committed.
+///
+/// This is the intent the installer would have sent to a receiver, and the
+/// one an app with a receiver starts in answer to it. The session is checked
+/// in the background after `commit`, and the question closes itself if it is
+/// opened before that has finished - so it is opened again until it stays.
+fn confirm_install(session_id: i32) -> Result<(), jni::errors::Error> {
+    use std::time::Duration;
+
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(1200));
+        open_install_question(session_id)?;
+        std::thread::sleep(Duration::from_millis(1500));
+        // The question is up when the focus is no longer ours.
+        if !window_has_focus()? {
+            return Ok(());
+        }
+    }
+    Err(jni::errors::Error::NullPtr("the system did not ask for confirmation"))
+}
+
+fn open_install_question(session_id: i32) -> Result<(), jni::errors::Error> {
+    use jni::objects::JValue;
+
+    /// `PackageManager.MATCH_SYSTEM_ONLY`.
+    const MATCH_SYSTEM_ONLY: i32 = 0x0010_0000;
+
+    with_activity(|env, activity| {
+        let action = env.new_string("android.content.pm.action.CONFIRM_INSTALL")?;
+        let intent = env.new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;)V",
+            &[(&action).into()],
+        )?;
+        // PackageInstaller.EXTRA_SESSION_ID
+        let key = env.new_string("android.content.pm.extra.SESSION_ID")?;
+        env.call_method(
+            &intent,
+            "putExtra",
+            "(Ljava/lang/String;I)Landroid/content/Intent;",
+            &[(&key).into(), JValue::Int(session_id)],
+        )?;
+        // Addressed to the system's installer by name, so that no other app
+        // can answer to the action and ask its own question instead.
+        let manager = env
+            .call_method(
+                activity,
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            )?
+            .l()?;
+        let installer = env
+            .call_method(
+                &manager,
+                "resolveActivity",
+                "(Landroid/content/Intent;I)Landroid/content/pm/ResolveInfo;",
+                &[(&intent).into(), JValue::Int(MATCH_SYSTEM_ONLY)],
+            )?
+            .l()?;
+        if installer.is_null() {
+            return Err(jni::errors::Error::NullPtr("no system installer"));
+        }
+        let info = env
+            .get_field(&installer, "activityInfo", "Landroid/content/pm/ActivityInfo;")?
+            .l()?;
+        let package = env.get_field(&info, "packageName", "Ljava/lang/String;")?.l()?;
+        env.call_method(
+            &intent,
+            "setPackage",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+            &[(&package).into()],
+        )?;
+        env.call_method(
+            activity,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[(&intent).into()],
+        )?;
+        Ok(())
+    })
+}
+
+/// Writes the APK into an install session and commits it. Returns the
+/// session's number, which is what the confirmation is asked for.
+fn hand_to_installer(apk: &[u8]) -> Result<i32, jni::errors::Error> {
     use jni::objects::JValue;
 
     with_activity(|env, activity| {
@@ -340,10 +428,9 @@ fn hand_to_installer(apk: &[u8]) -> Result<(), jni::errors::Error> {
             .call_method(&pending, "getIntentSender", "()Landroid/content/IntentSender;", &[])?
             .l()?;
 
-        // From here on it is the system's, and the user's.
         env.call_method(&session, "commit", "(Landroid/content/IntentSender;)V", &[(&sender).into()])?;
         env.call_method(&session, "close", "()V", &[])?;
-        Ok(())
+        Ok(session_id)
     })
 }
 
@@ -426,4 +513,359 @@ fn with_activity<T>(
         let _ = env.exception_clear();
     }
     outcome
+}
+
+// --- ping sounds (see src/sound.rs) -------------------------------------
+
+/// A sound being played. Dropping it stops the sound and releases the track:
+/// a phone has only a few dozen of them, for every app together.
+pub struct Playing {
+    track: jni::objects::GlobalRef,
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        let _ = with_activity(|env, _| {
+            env.call_method(&self.track, "release", "()V", &[])?;
+            Ok(())
+        });
+    }
+}
+
+/// Plays a WAV as written by `sound::to_wav`: the plain 44-byte header, then
+/// 16-bit samples. The JNI spelling of
+///
+/// ```java
+/// AudioTrack track = new AudioTrack(
+///     new AudioAttributes.Builder().setUsage(USAGE_NOTIFICATION)
+///         .setContentType(CONTENT_TYPE_SONIFICATION).build(),
+///     new AudioFormat.Builder().setEncoding(ENCODING_PCM_16BIT)
+///         .setSampleRate(rate).setChannelMask(mask).build(),
+///     samples.length, AudioTrack.MODE_STATIC, AudioManager.AUDIO_SESSION_ID_GENERATE);
+/// track.write(samples, 0, samples.length);
+/// track.play();
+/// ```
+///
+/// Played as a notification, so it follows the phone's notification volume
+/// and stays quiet when the phone is on silent.
+pub fn play_wav(wav: &[u8]) -> anyhow::Result<Playing> {
+    const USAGE_NOTIFICATION: i32 = 5;
+    const CONTENT_TYPE_SONIFICATION: i32 = 4;
+    const ENCODING_PCM_16BIT: i32 = 2;
+    const CHANNEL_OUT_MONO: i32 = 4;
+    const CHANNEL_OUT_STEREO: i32 = 12;
+    const MODE_STATIC: i32 = 0;
+
+    use jni::objects::JValue;
+
+    let (Some(header), Some(samples)) = (wav.get(..44), wav.get(44..)) else {
+        bail_tr!("this is not a sound that can be played", "этот файл не удалось распознать как звук");
+    };
+    let mask = if header[22] == 1 { CHANNEL_OUT_MONO } else { CHANNEL_OUT_STEREO };
+    let rate = i32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+
+    with_activity(|env, _| {
+        let builder = env.new_object("android/media/AudioAttributes$Builder", "()V", &[])?;
+        for (setter, value) in
+            [("setUsage", USAGE_NOTIFICATION), ("setContentType", CONTENT_TYPE_SONIFICATION)]
+        {
+            env.call_method(
+                &builder,
+                setter,
+                "(I)Landroid/media/AudioAttributes$Builder;",
+                &[JValue::Int(value)],
+            )?;
+        }
+        let attributes = env
+            .call_method(&builder, "build", "()Landroid/media/AudioAttributes;", &[])?
+            .l()?;
+
+        let builder = env.new_object("android/media/AudioFormat$Builder", "()V", &[])?;
+        for (setter, value) in [
+            ("setEncoding", ENCODING_PCM_16BIT),
+            ("setSampleRate", rate),
+            ("setChannelMask", mask),
+        ] {
+            env.call_method(
+                &builder,
+                setter,
+                "(I)Landroid/media/AudioFormat$Builder;",
+                &[JValue::Int(value)],
+            )?;
+        }
+        let format = env
+            .call_method(&builder, "build", "()Landroid/media/AudioFormat;", &[])?
+            .l()?;
+
+        let track = env.new_object(
+            "android/media/AudioTrack",
+            "(Landroid/media/AudioAttributes;Landroid/media/AudioFormat;III)V",
+            &[
+                (&attributes).into(),
+                (&format).into(),
+                JValue::Int(samples.len() as i32),
+                JValue::Int(MODE_STATIC),
+                JValue::Int(0),
+            ],
+        )?;
+        // Made before anything else can fail, so that it is released.
+        let playing = Playing { track: env.new_global_ref(&track)? };
+        let bytes = env.byte_array_from_slice(samples)?;
+        let written = env
+            .call_method(
+                &track,
+                "write",
+                "([BII)I",
+                &[(&bytes).into(), JValue::Int(0), JValue::Int(samples.len() as i32)],
+            )?
+            .i()?;
+        if written < 0 {
+            return Err(jni::errors::Error::NullPtr("AudioTrack took no samples"));
+        }
+        env.call_method(&track, "play", "()V", &[])?;
+        Ok(playing)
+    })
+    .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// One audio file the phone knows about.
+#[derive(Debug, Clone)]
+pub struct AudioFile {
+    /// Its number in the system's media list, which is how it is opened.
+    id: i64,
+    pub name: String,
+    pub seconds: u64,
+    pub bytes: u64,
+}
+
+/// Makes sure this app may read audio files, asking the user if it has not
+/// been allowed to yet. Blocks until they answer, so never call it from the
+/// UI thread.
+///
+/// The answer itself is delivered to Java code this app does not have, so it
+/// is read off the outside: the question takes the focus away from our
+/// window, and once the focus is back it has been answered.
+pub fn allow_audio_files() -> anyhow::Result<()> {
+    let refused = || {
+        anyhow::anyhow!(tr!(
+            "CDB may not read audio files. Allow it in Settings > Apps > CDB > Permissions.",
+            "Нет доступа к аудиофайлам. Разрешите его: Настройки > Приложения > CDB > Разрешения."
+        ))
+    };
+    let failed = |err: jni::errors::Error| anyhow::anyhow!("{err}");
+
+    if audio_files_allowed().map_err(failed)? {
+        return Ok(());
+    }
+    ask_for_audio_files().map_err(failed)?;
+
+    let wait_for_focus = |wanted: bool, tries: u32| {
+        (0..tries).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            window_has_focus().unwrap_or(false) == wanted
+        })
+    };
+    // After two refusals Android stops asking, and no question comes up.
+    if wait_for_focus(false, 20) {
+        wait_for_focus(true, 1200);
+    }
+    if audio_files_allowed().map_err(failed)? { Ok(()) } else { Err(refused()) }
+}
+
+fn audio_permission(env: &mut jni::JNIEnv) -> Result<&'static str, jni::errors::Error> {
+    // Android 13 split the one storage permission by kind of file.
+    let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
+    Ok(if sdk >= 33 {
+        "android.permission.READ_MEDIA_AUDIO"
+    } else {
+        "android.permission.READ_EXTERNAL_STORAGE"
+    })
+}
+
+fn audio_files_allowed() -> Result<bool, jni::errors::Error> {
+    with_activity(|env, activity| {
+        let permission = audio_permission(env)?;
+        let permission = env.new_string(permission)?;
+        let granted = env
+            .call_method(
+                activity,
+                "checkSelfPermission",
+                "(Ljava/lang/String;)I",
+                &[(&permission).into()],
+            )?
+            .i()?;
+        // PackageManager.PERMISSION_GRANTED
+        Ok(granted == 0)
+    })
+}
+
+fn ask_for_audio_files() -> Result<(), jni::errors::Error> {
+    with_activity(|env, activity| {
+        let permission = audio_permission(env)?;
+        let permission = env.new_string(permission)?;
+        let list = env.new_object_array(1, "java/lang/String", &permission)?;
+        env.call_method(
+            activity,
+            "requestPermissions",
+            "([Ljava/lang/String;I)V",
+            &[(&list).into(), jni::objects::JValue::Int(1)],
+        )?;
+        Ok(())
+    })
+}
+
+fn window_has_focus() -> Result<bool, jni::errors::Error> {
+    with_activity(|env, activity| env.call_method(activity, "hasWindowFocus", "()Z", &[])?.z())
+}
+
+/// The most files listed. Nobody scrolls further than this, and the newest
+/// come first.
+const MAX_AUDIO_FILES: usize = 300;
+
+/// The audio files on the phone that can be used as a sound, newest first.
+///
+/// The system's media list rather than its file picker: the picker reports
+/// what was chosen to `onActivityResult`, which only Java code can receive.
+pub fn audio_files() -> anyhow::Result<Vec<AudioFile>> {
+    query_audio_files().map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+fn query_audio_files() -> Result<Vec<AudioFile>, jni::errors::Error> {
+    use jni::objects::{JObject, JString, JValue};
+
+    with_activity(|env, activity| {
+        let resolver = env
+            .call_method(
+                activity,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )?
+            .l()?;
+        let uri = audio_uri(env)?;
+        let columns = env.new_object_array(4, "java/lang/String", JObject::null())?;
+        for (index, name) in ["_id", "_display_name", "duration", "_size"].iter().enumerate() {
+            let name = env.new_string(name)?;
+            env.set_object_array_element(&columns, index as i32, name)?;
+        }
+        let filter = env.new_string(format!(
+            "_size > 0 AND _size <= {}",
+            crate::sound::MAX_FILE_BYTES
+        ))?;
+        let order = env.new_string("date_added DESC")?;
+        let cursor = env
+            .call_method(
+                &resolver,
+                "query",
+                "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                &[
+                    (&uri).into(),
+                    (&columns).into(),
+                    (&filter).into(),
+                    (&JObject::null()).into(),
+                    (&order).into(),
+                ],
+            )?
+            .l()?;
+        if cursor.is_null() {
+            return Ok(Vec::new());
+        }
+
+        let mut files = Vec::new();
+        while files.len() < MAX_AUDIO_FILES
+            && env.call_method(&cursor, "moveToNext", "()Z", &[])?.z()?
+        {
+            let name = env
+                .call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[JValue::Int(1)])?
+                .l()?;
+            if name.is_null() {
+                continue;
+            }
+            let name = JString::from(name);
+            let text: String = env.get_string(&name)?.into();
+            env.delete_local_ref(name)?;
+            if !crate::sound::can_play(&text) {
+                continue;
+            }
+            let mut number = |column: i32| -> Result<i64, jni::errors::Error> {
+                env.call_method(&cursor, "getLong", "(I)J", &[JValue::Int(column)])?.j()
+            };
+            files.push(AudioFile {
+                id: number(0)?,
+                name: text,
+                // Rounded up: "0:00" would read as an empty file.
+                seconds: (number(2)?.max(0) as u64).div_ceil(1000),
+                bytes: number(3)?.max(0) as u64,
+            });
+        }
+        env.call_method(&cursor, "close", "()V", &[])?;
+        Ok(files)
+    })
+}
+
+/// `MediaStore.Audio.Media.EXTERNAL_CONTENT_URI`.
+fn audio_uri<'a>(
+    env: &mut jni::JNIEnv<'a>,
+) -> Result<jni::objects::JObject<'a>, jni::errors::Error> {
+    env.get_static_field(
+        "android/provider/MediaStore$Audio$Media",
+        "EXTERNAL_CONTENT_URI",
+        "Landroid/net/Uri;",
+    )?
+    .l()
+}
+
+/// Reads one of the files listed by [`audio_files`].
+pub fn read_audio_file(file: &AudioFile) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut opened = open_audio_file(file.id).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let mut data = Vec::new();
+    (&mut opened).take(crate::sound::MAX_FILE_BYTES + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > crate::sound::MAX_FILE_BYTES {
+        bail_tr!("the file is larger than {} MB", "файл больше {} МБ", crate::sound::MAX_FILE_BYTES / 1024 / 1024);
+    }
+    Ok(data)
+}
+
+fn open_audio_file(id: i64) -> Result<std::fs::File, jni::errors::Error> {
+    use std::os::fd::FromRawFd;
+
+    use jni::objects::JValue;
+
+    with_activity(|env, activity| {
+        let resolver = env
+            .call_method(
+                activity,
+                "getContentResolver",
+                "()Landroid/content/ContentResolver;",
+                &[],
+            )?
+            .l()?;
+        let list = audio_uri(env)?;
+        let uri = env
+            .call_static_method(
+                "android/content/ContentUris",
+                "withAppendedId",
+                "(Landroid/net/Uri;J)Landroid/net/Uri;",
+                &[(&list).into(), JValue::Long(id)],
+            )?
+            .l()?;
+        let mode = env.new_string("r")?;
+        let descriptor = env
+            .call_method(
+                &resolver,
+                "openFileDescriptor",
+                "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+                &[(&uri).into(), (&mode).into()],
+            )?
+            .l()?;
+        if descriptor.is_null() {
+            return Err(jni::errors::Error::NullPtr("no file descriptor"));
+        }
+        let fd = env.call_method(&descriptor, "detachFd", "()I", &[])?.i()?;
+        // SAFETY: `detachFd` gives the descriptor up to the caller, so this
+        // File is its only owner and closes it.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    })
 }

@@ -88,6 +88,21 @@ Two things worth knowing beyond the table:
   `windowSoftInputMode`, which the packaging tool cannot set - see the note
   in `Cargo.toml`.
 
+## Ping sounds and language
+
+Both work as on the desktop (see `../cdb/README.md`) and are set in Settings.
+Two things are done differently on a phone:
+
+- **Playing.** Through `AudioTrack`, as a notification sound: it follows the
+  phone's notification volume and is quiet when the phone is on silent.
+- **Adding a sound.** Android's file picker answers through
+  `onActivityResult`, which only Java code can receive, and this APK has
+  none. So the app asks for access to audio files - only when *Add a sound*
+  is pressed - and lists what is in the phone's media library itself.
+
+The version and the connection status have a line of their own above the tabs:
+Russian tab names leave no room beside them.
+
 ## Updating itself
 
 The Settings tab has an **Updates** section: which build this is, a **Check
@@ -128,11 +143,12 @@ Peer ID with the app's private storage).
 
 An app cannot replace its own APK — installing is the system's job. The
 checked bytes go straight into a `PackageInstaller` session, never to a file,
-and Android then puts up its own confirmation. If the user agrees, the system
-replaces CDB and reopens it; if they refuse, nothing has changed. Which they
-chose never comes back to the app: hearing it would need a
-`BroadcastReceiver`, which means Java inside the APK, and this one has none.
-So the app says "Android is asking you" and stops there, which is the honest
+and the app then opens the system's own confirmation for that session (Android
+reports that one is needed to a `BroadcastReceiver`, which means Java inside the
+APK, and this one has none - see `confirm_install` in `src/android.rs`). If the
+user agrees, the system replaces CDB and closes it; if they refuse, nothing has
+changed and **Install** can be pressed again. Which they chose never comes back
+to the app. So the app says "Android is asking you" and stops there, which is the honest
 description of what has happened.
 
 Before any of that, Android has to have been told to let CDB install apps at

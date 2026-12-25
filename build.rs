@@ -4,7 +4,11 @@ fn main() {
     record_target();
     embed_admin_key();
     compile_android_shims();
-    let config = slint_build::CompilerConfiguration::new().with_style("material".into());
+    let config = slint_build::CompilerConfiguration::new().with_style("material".into())
+        // Compiled in rather than read from disk: the app is one file.
+        .with_bundled_translations("lang")
+        // The catalogue is keyed by the English text alone.
+        .with_default_translation_context(slint_build::DefaultTranslationContext::None);
     slint_build::compile_with_config("ui/app.slint", config).expect("failed to compile Slint UI");
 }
 

@@ -44,21 +44,34 @@ pub enum Status {
 impl Status {
     /// One line for the Settings tab.
     pub fn message(&self) -> String {
+        let named = |mechanism: &str| match mechanism {
+            "KDE global shortcut" => tr!("KDE global shortcut", "комбинации клавиш KDE"),
+            "system hotkey" => tr!("system hotkey", "системное сочетание"),
+            "X11 key grab" => tr!("X11 key grab", "перехват клавиш X11"),
+            other => other.to_string(),
+        };
         match self {
-            Status::Cleared => "No bind set.".into(),
-            Status::Active { bind, mechanism } => format!("Active: {bind} - via {mechanism}."),
+            Status::Cleared => tr!("No bind set.", "Сочетание не задано.").into(),
+            Status::Active { bind, mechanism } => {
+                let mechanism = named(mechanism);
+                tr!("Active: {bind} - via {mechanism}.", "Работает: {bind} (через {mechanism}).")
+            }
             Status::Failed { bind, mechanism, reason } => {
-                format!("{bind} could not be registered ({mechanism}): {reason}.")
+                let mechanism = named(mechanism);
+                tr!("{bind} could not be registered ({mechanism}): {reason}.",
+                    "Не удалось включить {bind} ({mechanism}): {reason}.")
             }
             Status::Unsupported => {
                 if cfg!(target_os = "android") {
                     // Not a failure to report, and not something to offer a
                     // way round: Android gives no app the keyboard while
                     // another one is in front.
-                    "A global bind is a desktop feature; Android has no equivalent.".into()
+                    tr!("A global bind is a desktop feature; Android has no equivalent.",
+                        "Глобальное сочетание клавиш есть только на компьютере.").into()
                 } else {
-                    "No way to register a global bind on this system. Bind a shortcut to \
-                     'p2p-chat --focus' instead."
+                    tr!("No way to register a global bind on this system. Bind a shortcut to \
+                     'p2p-chat --focus' instead.",
+                        "В этой системе нельзя включить глобальное сочетание. Назначьте сочетание на команду «p2p-chat --focus».")
                         .into()
                 }
             }

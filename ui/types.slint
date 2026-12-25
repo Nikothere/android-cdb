@@ -87,3 +87,19 @@ export struct GrantChoice {
     name: string,
     seconds: int,
 }
+
+// One ping sound the Settings tab offers (see src/sound.rs).
+export struct SoundRow {
+    id: string,
+    name: string,
+    // Came with the app, and so cannot be deleted.
+    builtin: bool,
+    selected: bool,
+}
+
+// One audio file on the phone, offered as a ping sound (see
+// `android::audio_files`): its name, and its length and size in words.
+export struct SoundFile {
+    name: string,
+    detail: string,
+}

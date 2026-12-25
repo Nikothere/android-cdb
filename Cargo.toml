@@ -1,6 +1,6 @@
 [package]
 name = "p2p-chat"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 build = "build.rs"
 
@@ -69,6 +69,15 @@ reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
 ] }
+# Decoding ping sounds (see src/sound.rs). Pure Rust: nothing new to link.
+symphonia = { version = "0.5.5", default-features = false, features = [
+    "flac",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The Android backend (NativeActivity + Skia). Slint leaves winit and femtovg
@@ -89,12 +98,16 @@ arboard = "3"
 # hotkey is a desktop idea to begin with: an Android app cannot grab keys
 # outside itself, and there is no "other window" to be raised above.
 global-hotkey = "0.11"
+# The file dialog a sound is added with. A phone lists its audio files
+# instead (see `android::audio_files`).
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(windows)'.dependencies]
 # Foreground-window handling, which is what actually brings the window up
 # when the bind fires (see src/winfocus/windows.rs).
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Media_Audio",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
@@ -175,6 +188,16 @@ name = "android.permission.ACCESS_NETWORK_STATE"
 # still check for updates and say where the release is.
 [[package.metadata.android.uses_permission]]
 name = "android.permission.REQUEST_INSTALL_PACKAGES"
+
+# Choosing a ping sound among the audio files on the phone. Asked for only
+# when the user presses "Add a sound"; everything else works without it.
+# Android 13 split the storage permission by kind of file, hence two.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_AUDIO"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_EXTERNAL_STORAGE"
+max_sdk_version = 32
 
 [package.metadata.android.application]
 label = "CDB"
