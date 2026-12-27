@@ -377,3 +377,9 @@ msgstr "Новые сверху. Показаны только файлы WAV, M
 
 msgid "There are no such files on this phone."
 msgstr "На телефоне нет подходящих файлов."
+
+msgid "What's new in {}"
+msgstr "Что нового в {}"
+
+msgid "Got it"
+msgstr "Понятно"

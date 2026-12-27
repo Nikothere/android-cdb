@@ -157,10 +157,12 @@ pub fn can_install_packages() -> anyhow::Result<()> {
             "Android has not been told to let CDB install apps. Turn on \
              \"Install unknown apps\" for CDB in Settings, or install the \
              new version by hand.",
-                "Android не разрешает CDB устанавливать приложения. Включите для CDB «Установку неизвестных приложений» в настройках или установите новую версию вручную."
+                "Android не разрешает CDB устанавливать приложения. Включите для CDB «Установку неизвестных приложений» в настройках или установите новую версию вручную.",
+                "Android не дозволяє CDB встановлювати застосунки. Увімкніть для CDB «Встановлення невідомих застосунків» у налаштуваннях або встановіть нову версію вручну."
         ),
         Err(err) => bail_tr!("could not ask Android about installing: {err}",
-            "не удалось узнать у Android про установку: {err}"),
+            "не удалось узнать у Android про установку: {err}",
+            "не вдалося дізнатися в Android про встановлення: {err}"),
     }
 }
 
@@ -213,7 +215,7 @@ pub fn install_apk(apk: &[u8]) -> anyhow::Result<()> {
         // The exception, if there was one, has already been written to
         // logcat by `with_activity`; what is left is something to show on
         // the screen of a phone with no logcat attached to it.
-        anyhow::anyhow!(tr!("Android refused the install: {err}", "Android отказал в установке: {err}"))
+        anyhow::anyhow!(tr!("Android refused the install: {err}", "Android отказал в установке: {err}", "Android відмовив у встановленні: {err}"))
     })
 }
 
@@ -559,7 +561,7 @@ pub fn play_wav(wav: &[u8]) -> anyhow::Result<Playing> {
     use jni::objects::JValue;
 
     let (Some(header), Some(samples)) = (wav.get(..44), wav.get(44..)) else {
-        bail_tr!("this is not a sound that can be played", "этот файл не удалось распознать как звук");
+        bail_tr!("this is not a sound that can be played", "этот файл не удалось распознать как звук", "цей файл не вдалося розпізнати як звук");
     };
     let mask = if header[22] == 1 { CHANNEL_OUT_MONO } else { CHANNEL_OUT_STEREO };
     let rate = i32::from_le_bytes([header[24], header[25], header[26], header[27]]);
@@ -649,7 +651,8 @@ pub fn allow_audio_files() -> anyhow::Result<()> {
     let refused = || {
         anyhow::anyhow!(tr!(
             "CDB may not read audio files. Allow it in Settings > Apps > CDB > Permissions.",
-            "Нет доступа к аудиофайлам. Разрешите его: Настройки > Приложения > CDB > Разрешения."
+            "Нет доступа к аудиофайлам. Разрешите его: Настройки > Приложения > CDB > Разрешения.",
+            "Немає доступу до аудіофайлів. Дозвольте його: Налаштування > Застосунки > CDB > Дозволи."
         ))
     };
     let failed = |err: jni::errors::Error| anyhow::anyhow!("{err}");
@@ -823,7 +826,7 @@ pub fn read_audio_file(file: &AudioFile) -> anyhow::Result<Vec<u8>> {
     let mut data = Vec::new();
     (&mut opened).take(crate::sound::MAX_FILE_BYTES + 1).read_to_end(&mut data)?;
     if data.len() as u64 > crate::sound::MAX_FILE_BYTES {
-        bail_tr!("the file is larger than {} MB", "файл больше {} МБ", crate::sound::MAX_FILE_BYTES / 1024 / 1024);
+        bail_tr!("the file is larger than {} MB", "файл больше {} МБ", "файл більший за {} МБ", crate::sound::MAX_FILE_BYTES / 1024 / 1024);
     }
     Ok(data)
 }

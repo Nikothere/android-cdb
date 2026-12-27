@@ -103,6 +103,12 @@ Two things are done differently on a phone:
 The version and the connection status have a line of their own above the tabs:
 Russian tab names leave no room beside them.
 
+## What's new
+
+The first time a release is run, a window lists what it brought. The text is in
+`src/news.rs`; `Config::seen_news` remembers the release whose window was
+closed. For a new release, change `VERSION` there and the list with it.
+
 ## Updating itself
 
 The Settings tab has an **Updates** section: which build this is, a **Check

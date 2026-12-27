@@ -99,14 +99,17 @@ export component SettingsTab inherits ScrollView {
         spacing: Metrics.gap-md;
         alignment: start;
 
-        // In both languages at once: whoever needs this switch is the one
-        // who cannot read the other.
+        // In every language at once: whoever needs this switch is the one
+        // who cannot read the current one.
+        // The label has a line of its own: beside the three names it is wider
+        // than a phone.
+        Text { text: "Language / Язык / Мова:"; color: Palette.foreground; }
         HorizontalLayout {
-            spacing: Metrics.gap-sm;
+            spacing: Metrics.gap-xs;
             alignment: start;
-            Text { text: "Language / Язык:"; color: Palette.foreground; vertical-alignment: center; }
             M3SegmentedItem { text: "English"; selected: root.language == "en"; clicked => { root.language-picked("en"); } }
             M3SegmentedItem { text: "Русский"; selected: root.language == "ru"; clicked => { root.language-picked("ru"); } }
+            M3SegmentedItem { text: "Українська"; selected: root.language == "uk"; clicked => { root.language-picked("uk"); } }
         }
 
         Rectangle { height: 1px; background: Palette.border.with-alpha(0.3); }
