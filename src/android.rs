@@ -158,11 +158,13 @@ pub fn can_install_packages() -> anyhow::Result<()> {
              \"Install unknown apps\" for CDB in Settings, or install the \
              new version by hand.",
                 "Android не разрешает CDB устанавливать приложения. Включите для CDB «Установку неизвестных приложений» в настройках или установите новую версию вручную.",
-                "Android не дозволяє CDB встановлювати застосунки. Увімкніть для CDB «Встановлення невідомих застосунків» у налаштуваннях або встановіть нову версію вручну."
+                "Android не дозволяє CDB встановлювати застосунки. Увімкніть для CDB «Встановлення невідомих застосунків» у налаштуваннях або встановіть нову версію вручну.",
+                "Android ne dozvoljava CDB-u da instalira aplikacije. Uključite „Instaliranje nepoznatih aplikacija” za CDB u podešavanjima ili instalirajte novu verziju ručno."
         ),
         Err(err) => bail_tr!("could not ask Android about installing: {err}",
             "не удалось узнать у Android про установку: {err}",
-            "не вдалося дізнатися в Android про встановлення: {err}"),
+            "не вдалося дізнатися в Android про встановлення: {err}",
+            "Android nije moguće pitati za instalaciju: {err}"),
     }
 }
 
@@ -210,12 +212,23 @@ fn package_installs_allowed() -> Result<bool, jni::errors::Error> {
 ///
 /// The bytes are never written to a file: they go straight into the install
 /// session, so an update that is interrupted leaves nothing behind.
-pub fn install_apk(apk: &[u8]) -> anyhow::Result<()> {
-    hand_to_installer(apk).and_then(confirm_install).map_err(|err| {
+///
+/// `forced` asks Android 12 and later not to ask, which it grants an app that
+/// updates itself. If it does ask after all, so do we.
+pub fn install_apk(apk: &[u8], forced: bool) -> anyhow::Result<()> {
+    let confirm = |session_id| {
+        if forced {
+            // Replacing the app ends this process, so being here afterwards
+            // means it was not replaced.
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+        confirm_install(session_id)
+    };
+    hand_to_installer(apk, forced).and_then(confirm).map_err(|err| {
         // The exception, if there was one, has already been written to
         // logcat by `with_activity`; what is left is something to show on
         // the screen of a phone with no logcat attached to it.
-        anyhow::anyhow!(tr!("Android refused the install: {err}", "Android отказал в установке: {err}", "Android відмовив у встановленні: {err}"))
+        anyhow::anyhow!(tr!("Android refused the install: {err}", "Android отказал в установке: {err}", "Android відмовив у встановленні: {err}", "Android je odbio instalaciju: {err}"))
     })
 }
 
@@ -321,7 +334,7 @@ fn open_install_question(session_id: i32) -> Result<(), jni::errors::Error> {
 
 /// Writes the APK into an install session and commits it. Returns the
 /// session's number, which is what the confirmation is asked for.
-fn hand_to_installer(apk: &[u8]) -> Result<i32, jni::errors::Error> {
+fn hand_to_installer(apk: &[u8], forced: bool) -> Result<i32, jni::errors::Error> {
     use jni::objects::JValue;
 
     with_activity(|env, activity| {
@@ -347,6 +360,11 @@ fn hand_to_installer(apk: &[u8]) -> Result<i32, jni::errors::Error> {
             "(I)V",
             &[JValue::Int(MODE_FULL_INSTALL)],
         )?;
+        let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
+        if forced && sdk >= 31 {
+            // SessionParams.USER_ACTION_NOT_REQUIRED
+            env.call_method(&params, "setRequireUserAction", "(I)V", &[JValue::Int(2)])?;
+        }
         let session_id = env
             .call_method(
                 &installer,
@@ -411,7 +429,6 @@ fn hand_to_installer(apk: &[u8]) -> Result<i32, jni::errors::Error> {
             &[(&package).into()],
         )?;
 
-        let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
         let flags = if sdk >= 31 { FLAG_UPDATE_CURRENT | FLAG_MUTABLE } else { FLAG_UPDATE_CURRENT };
         let pending = env
             .call_static_method(
@@ -561,7 +578,7 @@ pub fn play_wav(wav: &[u8]) -> anyhow::Result<Playing> {
     use jni::objects::JValue;
 
     let (Some(header), Some(samples)) = (wav.get(..44), wav.get(44..)) else {
-        bail_tr!("this is not a sound that can be played", "этот файл не удалось распознать как звук", "цей файл не вдалося розпізнати як звук");
+        bail_tr!("this is not a sound that can be played", "этот файл не удалось распознать как звук", "цей файл не вдалося розпізнати як звук", "ovaj zvuk nije moguće pustiti");
     };
     let mask = if header[22] == 1 { CHANNEL_OUT_MONO } else { CHANNEL_OUT_STEREO };
     let rate = i32::from_le_bytes([header[24], header[25], header[26], header[27]]);
@@ -640,27 +657,41 @@ pub struct AudioFile {
     pub bytes: u64,
 }
 
-/// Makes sure this app may read audio files, asking the user if it has not
+/// What the app asks to read, each with a permission of its own.
+#[derive(Debug, Clone, Copy)]
+pub enum Media {
+    Audio,
+    Photos,
+}
+
+/// Makes sure this app may read files of one kind, asking the user if it has not
 /// been allowed to yet. Blocks until they answer, so never call it from the
 /// UI thread.
 ///
 /// The answer itself is delivered to Java code this app does not have, so it
 /// is read off the outside: the question takes the focus away from our
 /// window, and once the focus is back it has been answered.
-pub fn allow_audio_files() -> anyhow::Result<()> {
-    let refused = || {
-        anyhow::anyhow!(tr!(
+pub fn allow_files(kind: Media) -> anyhow::Result<()> {
+    let refused = || match kind {
+        Media::Photos => anyhow::anyhow!(tr!(
+            "CDB may not read photos. Allow it in Settings > Apps > CDB > Permissions.",
+            "Нет доступа к фото. Разрешите его: Настройки > Приложения > CDB > Разрешения.",
+            "Немає доступу до фото. Дозвольте його: Налаштування > Застосунки > CDB > Дозволи.",
+            "CDB nema pristup fotografijama. Dozvolite ga u Podešavanja > Aplikacije > CDB > Dozvole."
+        )),
+        Media::Audio => anyhow::anyhow!(tr!(
             "CDB may not read audio files. Allow it in Settings > Apps > CDB > Permissions.",
             "Нет доступа к аудиофайлам. Разрешите его: Настройки > Приложения > CDB > Разрешения.",
-            "Немає доступу до аудіофайлів. Дозвольте його: Налаштування > Застосунки > CDB > Дозволи."
-        ))
+            "Немає доступу до аудіофайлів. Дозвольте його: Налаштування > Застосунки > CDB > Дозволи.",
+            "CDB nema pristup zvučnim datotekama. Dozvolite ga u Podešavanja > Aplikacije > CDB > Dozvole."
+        )),
     };
     let failed = |err: jni::errors::Error| anyhow::anyhow!("{err}");
 
-    if audio_files_allowed().map_err(failed)? {
+    if files_allowed(kind).map_err(failed)? {
         return Ok(());
     }
-    ask_for_audio_files().map_err(failed)?;
+    ask_for_files(kind).map_err(failed)?;
 
     let wait_for_focus = |wanted: bool, tries: u32| {
         (0..tries).any(|_| {
@@ -672,22 +703,22 @@ pub fn allow_audio_files() -> anyhow::Result<()> {
     if wait_for_focus(false, 20) {
         wait_for_focus(true, 1200);
     }
-    if audio_files_allowed().map_err(failed)? { Ok(()) } else { Err(refused()) }
+    if files_allowed(kind).map_err(failed)? { Ok(()) } else { Err(refused()) }
 }
 
-fn audio_permission(env: &mut jni::JNIEnv) -> Result<&'static str, jni::errors::Error> {
+fn media_permission(env: &mut jni::JNIEnv, kind: Media) -> Result<&'static str, jni::errors::Error> {
     // Android 13 split the one storage permission by kind of file.
     let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
-    Ok(if sdk >= 33 {
-        "android.permission.READ_MEDIA_AUDIO"
-    } else {
-        "android.permission.READ_EXTERNAL_STORAGE"
+    Ok(match kind {
+        _ if sdk < 33 => "android.permission.READ_EXTERNAL_STORAGE",
+        Media::Audio => "android.permission.READ_MEDIA_AUDIO",
+        Media::Photos => "android.permission.READ_MEDIA_IMAGES",
     })
 }
 
-fn audio_files_allowed() -> Result<bool, jni::errors::Error> {
+fn files_allowed(kind: Media) -> Result<bool, jni::errors::Error> {
     with_activity(|env, activity| {
-        let permission = audio_permission(env)?;
+        let permission = media_permission(env, kind)?;
         let permission = env.new_string(permission)?;
         let granted = env
             .call_method(
@@ -702,9 +733,9 @@ fn audio_files_allowed() -> Result<bool, jni::errors::Error> {
     })
 }
 
-fn ask_for_audio_files() -> Result<(), jni::errors::Error> {
+fn ask_for_files(kind: Media) -> Result<(), jni::errors::Error> {
     with_activity(|env, activity| {
-        let permission = audio_permission(env)?;
+        let permission = media_permission(env, kind)?;
         let permission = env.new_string(permission)?;
         let list = env.new_object_array(1, "java/lang/String", &permission)?;
         env.call_method(
@@ -826,49 +857,221 @@ pub fn read_audio_file(file: &AudioFile) -> anyhow::Result<Vec<u8>> {
     let mut data = Vec::new();
     (&mut opened).take(crate::sound::MAX_FILE_BYTES + 1).read_to_end(&mut data)?;
     if data.len() as u64 > crate::sound::MAX_FILE_BYTES {
-        bail_tr!("the file is larger than {} MB", "файл больше {} МБ", "файл більший за {} МБ", crate::sound::MAX_FILE_BYTES / 1024 / 1024);
+        bail_tr!("the file is larger than {} MB", "файл больше {} МБ", "файл більший за {} МБ", "datoteka je veća od {} MB", crate::sound::MAX_FILE_BYTES / 1024 / 1024);
     }
     Ok(data)
 }
 
 fn open_audio_file(id: i64) -> Result<std::fs::File, jni::errors::Error> {
+    with_activity(|env, activity| {
+        let list = audio_uri(env)?;
+        let uri = item_uri(env, &list, id)?;
+        open_uri(env, activity, &uri, "r")
+    })
+}
+
+fn resolver<'a>(
+    env: &mut jni::JNIEnv<'a>,
+    activity: &jni::objects::JObject,
+) -> Result<jni::objects::JObject<'a>, jni::errors::Error> {
+    env.call_method(activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()
+}
+
+/// The address of item `id` in one of the system's media lists.
+fn item_uri<'a>(
+    env: &mut jni::JNIEnv<'a>,
+    list: &jni::objects::JObject,
+    id: i64,
+) -> Result<jni::objects::JObject<'a>, jni::errors::Error> {
+    env.call_static_method(
+        "android/content/ContentUris",
+        "withAppendedId",
+        "(Landroid/net/Uri;J)Landroid/net/Uri;",
+        &[list.into(), jni::objects::JValue::Long(id)],
+    )?
+    .l()
+}
+
+fn open_uri(
+    env: &mut jni::JNIEnv,
+    activity: &jni::objects::JObject,
+    uri: &jni::objects::JObject,
+    mode: &str,
+) -> Result<std::fs::File, jni::errors::Error> {
     use std::os::fd::FromRawFd;
 
-    use jni::objects::JValue;
+    let resolver = resolver(env, activity)?;
+    let mode = env.new_string(mode)?;
+    let descriptor = env
+        .call_method(
+            &resolver,
+            "openFileDescriptor",
+            "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+            &[uri.into(), (&mode).into()],
+        )?
+        .l()?;
+    if descriptor.is_null() {
+        return Err(jni::errors::Error::NullPtr("no file descriptor"));
+    }
+    let fd = env.call_method(&descriptor, "detachFd", "()I", &[])?.i()?;
+    // SAFETY: `detachFd` gives the descriptor up to the caller, so this
+    // File is its only owner and closes it.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+// --- photos (see src/picture.rs) ----------------------------------------
+
+/// The most photos offered to choose from, the newest first.
+const MAX_PHOTO_FILES: usize = 120;
+
+/// `MediaStore.Images.Media.EXTERNAL_CONTENT_URI`.
+fn photo_uri<'a>(env: &mut jni::JNIEnv<'a>) -> Result<jni::objects::JObject<'a>, jni::errors::Error> {
+    env.get_static_field(
+        "android/provider/MediaStore$Images$Media",
+        "EXTERNAL_CONTENT_URI",
+        "Landroid/net/Uri;",
+    )?
+    .l()
+}
+
+/// The newest photos on the phone, by their numbers in the media list.
+pub fn photo_files() -> anyhow::Result<Vec<i64>> {
+    use jni::objects::{JObject, JValue};
 
     with_activity(|env, activity| {
-        let resolver = env
-            .call_method(
-                activity,
-                "getContentResolver",
-                "()Landroid/content/ContentResolver;",
-                &[],
-            )?
-            .l()?;
-        let list = audio_uri(env)?;
-        let uri = env
-            .call_static_method(
-                "android/content/ContentUris",
-                "withAppendedId",
-                "(Landroid/net/Uri;J)Landroid/net/Uri;",
-                &[(&list).into(), JValue::Long(id)],
-            )?
-            .l()?;
-        let mode = env.new_string("r")?;
-        let descriptor = env
+        let resolver = resolver(env, activity)?;
+        let uri = photo_uri(env)?;
+        let id = env.new_string("_id")?;
+        let columns = env.new_object_array(1, "java/lang/String", &id)?;
+        let filter = env.new_string("_size > 0")?;
+        let order = env.new_string("date_added DESC")?;
+        let cursor = env
             .call_method(
                 &resolver,
-                "openFileDescriptor",
-                "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
-                &[(&uri).into(), (&mode).into()],
+                "query",
+                "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                &[(&uri).into(), (&columns).into(), (&filter).into(), (&JObject::null()).into(), (&order).into()],
             )?
             .l()?;
-        if descriptor.is_null() {
-            return Err(jni::errors::Error::NullPtr("no file descriptor"));
+        let mut files = Vec::new();
+        if cursor.is_null() {
+            return Ok(files);
         }
-        let fd = env.call_method(&descriptor, "detachFd", "()I", &[])?.i()?;
-        // SAFETY: `detachFd` gives the descriptor up to the caller, so this
-        // File is its only owner and closes it.
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        while files.len() < MAX_PHOTO_FILES && env.call_method(&cursor, "moveToNext", "()Z", &[])?.z()? {
+            files.push(env.call_method(&cursor, "getLong", "(I)J", &[JValue::Int(0)])?.j()?);
+        }
+        env.call_method(&cursor, "close", "()V", &[])?;
+        Ok(files)
     })
+    .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// The system's own small copy of a photo, as a JPEG. Android 9 has none to
+/// give, and there the photo itself is read.
+pub fn photo_thumbnail(id: i64, side: i32) -> anyhow::Result<Vec<u8>> {
+    use jni::objects::{JByteArray, JObject, JValue};
+
+    let small = with_activity(|env, activity| {
+        let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
+        if sdk < 29 {
+            return Ok(None);
+        }
+        let resolver = resolver(env, activity)?;
+        let list = photo_uri(env)?;
+        let uri = item_uri(env, &list, id)?;
+        let size = env.new_object("android/util/Size", "(II)V", &[JValue::Int(side), JValue::Int(side)])?;
+        let bitmap = env
+            .call_method(
+                &resolver,
+                "loadThumbnail",
+                "(Landroid/net/Uri;Landroid/util/Size;Landroid/os/CancellationSignal;)Landroid/graphics/Bitmap;",
+                &[(&uri).into(), (&size).into(), (&JObject::null()).into()],
+            )?
+            .l()?;
+        let format = env
+            .get_static_field("android/graphics/Bitmap$CompressFormat", "JPEG", "Landroid/graphics/Bitmap$CompressFormat;")?
+            .l()?;
+        let out = env.new_object("java/io/ByteArrayOutputStream", "()V", &[])?;
+        env.call_method(
+            &bitmap,
+            "compress",
+            "(Landroid/graphics/Bitmap$CompressFormat;ILjava/io/OutputStream;)Z",
+            &[(&format).into(), JValue::Int(80), (&out).into()],
+        )?;
+        let bytes = JByteArray::from(env.call_method(&out, "toByteArray", "()[B", &[])?.l()?);
+        Ok(Some(env.convert_byte_array(&bytes)?))
+    })
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    match small {
+        Some(small) => Ok(small),
+        None => read_photo(id),
+    }
+}
+
+/// Reads one of the photos listed by [`photo_files`].
+pub fn read_photo(id: i64) -> anyhow::Result<Vec<u8>> {
+    let file = with_activity(|env, activity| {
+        let list = photo_uri(env)?;
+        let uri = item_uri(env, &list, id)?;
+        open_uri(env, activity, &uri, "r")
+    })
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    crate::picture::read_open(file)
+}
+
+/// The picture on the clipboard, or `None` if that is not what is on it. An
+/// app that copies one leaves an address to read it at.
+pub fn clipboard_photo() -> anyhow::Result<Option<Vec<u8>>> {
+    use jni::objects::JValue;
+
+    let file = with_activity(|env, activity| {
+        let service = env.new_string("clipboard")?;
+        let manager = env
+            .call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[(&service).into()])?
+            .l()?;
+        let clip = env.call_method(&manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?.l()?;
+        if clip.is_null() || env.call_method(&clip, "getItemCount", "()I", &[])?.i()? == 0 {
+            return Ok(None);
+        }
+        let item = env
+            .call_method(&clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", &[JValue::Int(0)])?
+            .l()?;
+        let uri = env.call_method(&item, "getUri", "()Landroid/net/Uri;", &[])?.l()?;
+        if uri.is_null() {
+            return Ok(None);
+        }
+        open_uri(env, activity, &uri, "r").map(Some)
+    })
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    file.map(crate::picture::read_open).transpose()
+}
+
+/// Puts a photo from the chat in the phone's gallery.
+pub fn save_photo(name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let mut file = with_activity(|env, activity| {
+        let values = env.new_object("android/content/ContentValues", "()V", &[])?;
+        for (key, value) in [("_display_name", name), ("mime_type", "image/jpeg")] {
+            let (key, value) = (env.new_string(key)?, env.new_string(value)?);
+            env.call_method(&values, "put", "(Ljava/lang/String;Ljava/lang/String;)V", &[(&key).into(), (&value).into()])?;
+        }
+        let resolver = resolver(env, activity)?;
+        let list = photo_uri(env)?;
+        let uri = env
+            .call_method(
+                &resolver,
+                "insert",
+                "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;",
+                &[(&list).into(), (&values).into()],
+            )?
+            .l()?;
+        if uri.is_null() {
+            return Err(jni::errors::Error::NullPtr("the gallery took no photo"));
+        }
+        open_uri(env, activity, &uri, "w")
+    })
+    .map_err(|err| anyhow::anyhow!("{err}"))?;
+    file.write_all(bytes)?;
+    Ok(())
 }

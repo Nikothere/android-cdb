@@ -18,10 +18,14 @@ mod keybind;
 // rather than being a set of functions nothing calls.
 #[cfg(not(target_os = "android"))]
 mod ipc;
+mod ledger;
+mod link;
 mod markdown;
 mod mentions;
 mod net;
 mod news;
+mod photos;
+mod picture;
 mod sound;
 mod update;
 #[cfg(test)]
@@ -31,6 +35,7 @@ mod winfocus;
 slint::include_modules!();
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -39,6 +44,7 @@ use std::time::{Duration, Instant};
 use admin::{AdminAction, AdminCert};
 use color::{color_to_u32, u32_to_color};
 use net::{NetCommand, NetEvent, PeerSnapshot, Profile, short_id};
+use photos::PhotoRef;
 use slint::{Model, VecModel};
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -66,6 +72,21 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 const SYSTEM_COLOR: u32 = 0xA0AAC6;
 
+/// How long the chat counts down before a forced update.
+const FORCED_UPDATE_SECONDS: u32 = 10;
+
+/// Longest side of a photo as the chat keeps it, in pixels; the full one is
+/// read again when it is opened.
+const THUMBNAIL_SIDE: u32 = 480;
+/// How many photos the chat keeps drawn. Older ones turn into a line to click.
+const MAX_SHOWN_PHOTOS: usize = 60;
+
+/// `MessageRow::photo_state`, as chat_tab.slint reads it.
+const PHOTO_NONE: i32 = 0;
+const PHOTO_LOADING: i32 = 1;
+const PHOTO_SHOWN: i32 = 2;
+const PHOTO_MISSING: i32 = 3;
+
 /// The red a blocking system notice is written in - the "you are not in a
 /// group" line, above all. Markup carries a fixed colour rather than a
 /// palette role, so this one has to read on a light and a dark background
@@ -80,7 +101,8 @@ fn no_group_notice() -> String {
          or paste an invite code - until then you cannot send or receive messages.",
         "Вы не в группе. Откройте вкладку «Группы», чтобы создать группу, войти в неё \
          или вставить код приглашения. До этого нельзя ни писать, ни получать сообщения.",
-        "Ви не в групі. Відкрийте вкладку «Групи», щоб створити групу, увійти до неї або вставити код запрошення. До цього не можна ні писати, ні отримувати повідомлення."
+        "Ви не в групі. Відкрийте вкладку «Групи», щоб створити групу, увійти до неї або вставити код запрошення. До цього не можна ні писати, ні отримувати повідомлення.",
+        "Niste u grupi. Otvorite karticu „Grupe” da napravite grupu, uđete u neku ili nalepite kod pozivnice. Do tada ne možete ni da pišete ni da primate poruke."
     )
 }
 
@@ -111,6 +133,7 @@ static WAKE_QUEUED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, Clone)]
 enum PendingAdmin {
     Rename { target: String },
+    HiddenNick { target: String },
     Timeout { target: String, seconds: u64 },
     Untimeout { target: String },
     Unadmin { target: String },
@@ -131,7 +154,8 @@ impl AdminTimeout {
         let mut notice = match self.until {
             None => tr!("You are timed out by an administrator until it is lifted.",
                 "Администратор выдал вам тайм-аут до его снятия.",
-                "Адміністратор видав вам тайм-аут до його зняття.").to_string(),
+                "Адміністратор видав вам тайм-аут до його зняття.",
+                "Administrator vam je dao tajm-aut dok ga ne skine.").to_string(),
             Some(until) => {
                 let left = until.checked_duration_since(Instant::now())?;
                 if left.is_zero() {
@@ -141,12 +165,13 @@ impl AdminTimeout {
                     "You are timed out by an administrator for another {}.",
                         "Администратор выдал вам тайм-аут, осталось: {}.",
                         "Адміністратор видав вам тайм-аут, залишилося: {}.",
+                        "Administrator vam je dao tajm-aut, preostalo: {}.",
                     approx_duration(left)
                 )
             }
         };
         if !self.reason.is_empty() {
-            notice.push_str(&tr!(" Reason: {}", " Причина: {}", " Причина: {}", self.reason));
+            notice.push_str(&tr!(" Reason: {}", " Причина: {}", " Причина: {}", " Razlog: {}", self.reason));
         }
         Some(notice)
     }
@@ -156,10 +181,18 @@ impl AdminTimeout {
 fn approx_duration(left: Duration) -> String {
     let secs = left.as_secs() + 1;
     match secs {
-        0..=90 => tr!("{secs}s", "{secs} с", "{secs} с"),
-        91..=5400 => tr!("{} min", "{} мин", "{} хв", secs.div_ceil(60)),
-        _ => tr!("{} h", "{} ч", "{} год", secs.div_ceil(3600)),
+        0..=90 => tr!("{secs}s", "{secs} с", "{secs} с", "{secs} s"),
+        91..=5400 => tr!("{} min", "{} мин", "{} хв", "{} min", secs.div_ceil(60)),
+        _ => tr!("{} h", "{} ч", "{} год", "{} h", secs.div_ceil(3600)),
     }
+}
+
+/// A photo in the full-window view, which is either one about to be sent or
+/// one from the chat.
+enum Viewed {
+    Outgoing(picture::Prepared),
+    /// The bytes come a moment after the view opens.
+    Sent(PhotoRef, Option<Arc<Vec<u8>>>),
 }
 
 struct AppState {
@@ -258,6 +291,24 @@ struct AppState {
     /// restarted per message instead of one timer created per message.
     scroll_timer: slint::Timer,
 
+    /// What people's nicknames turn into while they are pointed at, by node id.
+    /// Heard from them; this client's own is in Settings.
+    hidden_nicks: HashMap<String, String>,
+    /// Waits for the typing to stop before announcing a new one.
+    hidden_nick_timer: slint::Timer,
+    /// What the root was last heard to allow, by group (see `admin::Policy`):
+    /// the topic and the policy, both encoded.
+    group_policies: Vec<(String, String)>,
+    viewed: Option<Viewed>,
+    /// The administration site waiting for an answer (see `src/link.rs`).
+    link_site: Option<iroh::PublicKey>,
+    /// Seconds left before a forced update, while it is being counted down.
+    countdown: Option<u32>,
+    countdown_timer: slint::Timer,
+    /// The root ordered an update: whatever is found is installed and run
+    /// without asking.
+    update_forced: bool,
+
     /// The release whose "What's new" window was closed last.
     seen_news: String,
     /// Plays the ping sound, and which one it is (see `sound::Sound::id`).
@@ -266,6 +317,9 @@ struct AppState {
     /// The phone's audio files, as last listed for the user to choose from.
     #[cfg(target_os = "android")]
     sound_files: Vec<android::AudioFile>,
+    /// The photos listed to choose from.
+    #[cfg(target_os = "android")]
+    photo_files: Vec<i64>,
 
     binds: keybind::Binds,
     /// `None` if there is no X server to talk to (then window activation
@@ -288,7 +342,12 @@ impl AppState {
             nickname: self.effective_nickname(),
             nick_color: color_to_u32(self.ui.get_nick_color()),
             role: self.own_role.clone(),
+            hidden_nick: self.own_hidden_nick(),
         }
+    }
+
+    fn own_hidden_nick(&self) -> String {
+        net::sanitize_line(&self.ui.get_hidden_nick(), net::MAX_NICKNAME_CHARS)
     }
 
     fn send_announce(&self) {
@@ -302,6 +361,8 @@ impl AppState {
             nickname: self.ui.get_nickname().to_string(),
             nick_color: color_to_u32(self.ui.get_nick_color()),
             role: self.own_role.clone(),
+            hidden_nick: self.ui.get_hidden_nick().to_string(),
+            group_policies: self.group_policies.clone(),
             overlay_opacity: self.ui.get_overlay_opacity(),
             overlay_bg: color_to_u32(self.ui.get_overlay_bg()),
             message_text_size: self.ui.get_message_text_size(),
@@ -338,13 +399,13 @@ impl AppState {
     }
 
     fn push_system(&mut self, text: impl Into<String>) {
-        self.push_row(&tr!("System", "Система", "Система"), SYSTEM_COLOR, "", &text.into(), true, "", "");
+        self.push_row(&tr!("System", "Система", "Система", "Sistem"), SYSTEM_COLOR, "", &text.into(), true, "", "");
     }
 
     /// A system line the user is meant to act on, in red: it says why
     /// something they tried did not happen.
     fn push_alert(&mut self, text: impl Into<String>) {
-        self.push_row(&tr!("System", "Система", "Система"), ALERT_COLOR, "", &text.into(), true, "", "");
+        self.push_row(&tr!("System", "Система", "Система", "Sistem"), ALERT_COLOR, "", &text.into(), true, "", "");
     }
 
     /// Records which group the user is in (`None` for none at all) and tells
@@ -360,7 +421,7 @@ impl AppState {
             None => {
                 // Not a room name anyone can have: `normalize_room` trims,
                 // and the Groups tab refuses an empty name.
-                self.ui.set_room(tr!("none", "нет", "немає").into());
+                self.ui.set_room(tr!("none", "нет", "немає", "nema").into());
                 self.ui.set_in_group(false);
                 self.ui.set_invite_ticket("".into());
             }
@@ -464,6 +525,9 @@ impl AppState {
         // the quote is drawn separately, so only the body is rendered here -
         // and only the body is what "Copy" copies or a further reply quotes.
         let (quote, body_text) = markdown::split_reply(text);
+        // A photo travels as a line naming it, which is not for reading.
+        let photo = if is_system { None } else { PhotoRef::parse(body_text) };
+        let body_text = if photo.is_some() { "" } else { body_text };
         // A line the app wrote itself mentions nobody, so it does not need
         // the room's names worked out for it.
         let me = self.effective_nickname();
@@ -503,7 +567,20 @@ impl AppState {
             author: author.into(),
             author_id: author_id.into(),
             mid: mid.into(),
-            text: body_text.into(),
+            text: match photo {
+                Some(_) => "\u{1f4f7}".into(),
+                None => body_text.into(),
+            },
+            raw: body_text.into(),
+            nick_color: u32_to_color(nick_color),
+            has_hidden: false,
+            hidden_nick: "".into(),
+            body_hidden: slint::StyledText::default(),
+            photo: slint::Image::default(),
+            photo_line: photo.map(|photo| photo.encode()).unwrap_or_default().into(),
+            photo_state: if photo.is_some() { PHOTO_LOADING } else { PHOTO_NONE },
+            photo_width: photo.map_or(0, |photo| photo.width as i32),
+            photo_height: photo.map_or(0, |photo| photo.height as i32),
             quote: quote.unwrap_or_default().into(),
             mentions_me: line.mentions_me,
             marked: mark.is_some(),
@@ -515,12 +592,456 @@ impl AppState {
         // reader is looking at: someone who scrolled up to read something is
         // left where they are instead of being dragged down to the new line.
         self.ui.invoke_chat_note_incoming(line.mentions_me);
+        let row = self.with_hidden_nick(row);
         self.messages.push(row);
         while self.messages.row_count() > MAX_HISTORY {
             self.messages.remove(0);
         }
         self.queue_scroll();
         ping
+    }
+
+    /// The row with what its author's nickname turns into under the pointer,
+    /// as last heard.
+    fn with_hidden_nick(&self, mut row: MessageRow) -> MessageRow {
+        let hidden = if row.is_system || row.author_id.is_empty() {
+            String::new()
+        } else if row.author_id == self.ui.get_peer_id() {
+            self.own_hidden_nick()
+        } else {
+            self.hidden_nicks.get(row.author_id.as_str()).cloned().unwrap_or_default()
+        };
+        row.has_hidden = !hidden.is_empty();
+        if row.has_hidden {
+            let me = self.effective_nickname();
+            let nicks = self.room_nicks();
+            let room = markdown::Room { me: &me, nicks: &nicks };
+            row.body_hidden = markdown::build_line(&hidden, color_to_u32(row.nick_color), &row.raw, false, &room).body;
+        }
+        row.hidden_nick = hidden.into();
+        row
+    }
+
+    /// Brings the lines `author_id` has already written up to date with their
+    /// hidden nickname.
+    fn refresh_hidden_nick(&self, author_id: &str) {
+        for index in 0..self.messages.row_count() {
+            let Some(row) = self.messages.row_data(index) else { continue };
+            if row.author_id == author_id && !row.is_system {
+                self.messages.set_row_data(index, self.with_hidden_nick(row));
+            }
+        }
+    }
+
+    fn hidden_nick_edited(&mut self) {
+        self.refresh_hidden_nick(&self.ui.get_peer_id());
+        self.hidden_nick_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(700), || {
+            with_state(|state| {
+                state.send_announce();
+                state.save_config();
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------
+    // Photos
+    // ---------------------------------------------------------------
+
+    /// Whether a photo can go out now. Says why where it cannot.
+    fn may_send_photo(&mut self) -> bool {
+        if self.room.is_none() {
+            self.push_alert(no_group_notice());
+            return false;
+        }
+        if !self.ui.get_photos_allowed() {
+            self.push_alert(tr!("Photos are not allowed in this group.",
+                "В этой группе фото отправлять нельзя.",
+                "У цій групі фото надсилати не можна.",
+                "U ovoj grupi slanje fotografija nije dozvoljeno."));
+            return false;
+        }
+        !self.ui.get_photo_busy()
+    }
+
+    /// On a phone: asks for access to the photos, then shows the newest of
+    /// them to choose from (see `photo-files-open` in ui/app.slint).
+    #[cfg(target_os = "android")]
+    fn attach_photo(&mut self) {
+        if !self.may_send_photo() {
+            return;
+        }
+        self.ui.set_photo_busy(true);
+        // Or the keyboard comes back up over the list.
+        self.ui.invoke_release_chat_input();
+        in_background(
+            || {
+                android::allow_files(android::Media::Photos)?;
+                android::photo_files()
+            },
+            |state, files| {
+                state.ui.set_photo_busy(false);
+                // Without access there is still the clipboard.
+                let files = files.unwrap_or_else(|err| {
+                    state.push_alert(format!("{err:#}"));
+                    Vec::new()
+                });
+                let empty: Vec<slint::Image> = files.iter().map(|_| slint::Image::default()).collect();
+                state.photo_files = files.clone();
+                state.ui.set_photo_files(Rc::new(VecModel::from(empty)).into());
+                state.ui.set_photo_files_open(true);
+                std::thread::spawn(move || {
+                    for (index, id) in files.into_iter().enumerate() {
+                        let small = android::photo_thumbnail(id, 256).ok();
+                        let small = small.and_then(|bytes| picture::thumbnail(&bytes, 256));
+                        let sent = slint::invoke_from_event_loop(move || {
+                            with_state(|state| {
+                                // Closed, or opened again with another list.
+                                if state.ui.get_photo_files_open() && state.photo_files.get(index) == Some(&id) {
+                                    let small = small.map(slint::Image::from_rgba8).unwrap_or_default();
+                                    state.ui.get_photo_files().set_row_data(index, small);
+                                }
+                            });
+                        });
+                        if sent.is_err() {
+                            return;
+                        }
+                    }
+                });
+            },
+        );
+    }
+
+    /// The one chosen from that list.
+    #[cfg(target_os = "android")]
+    fn attach_listed_photo(&mut self, index: i32) {
+        let Some(id) = self.photo_files.get(index.max(0) as usize).copied() else { return };
+        self.prepare_photo(move || Some(android::read_photo(id).and_then(|bytes| picture::prepare_file(&bytes))));
+    }
+
+    #[cfg(target_os = "android")]
+    fn paste_photo(&mut self) -> bool {
+        if self.may_send_photo() {
+            self.prepare_photo(|| {
+                Some(android::clipboard_photo().and_then(|found| match found {
+                    Some(bytes) => picture::prepare_file(&bytes),
+                    None => bail_tr!("there is no picture on the clipboard", "в буфере обмена нет картинки", "у буфері обміну немає картинки", "u ostavi nema slike"),
+                }))
+            });
+        }
+        true
+    }
+
+    /// Asks for a picture and shows it before it is sent.
+    #[cfg(not(target_os = "android"))]
+    fn attach_photo(&mut self) {
+
+        if !self.may_send_photo() {
+            return;
+        }
+        let title = tr!("Choose a photo", "Выберите фото", "Виберіть фото", "Izaberite fotografiju");
+        let filter = tr!("Pictures", "Картинки", "Картинки", "Slike");
+        self.prepare_photo(move || {
+            // Upper case too: the filter is matched exactly on Linux.
+            let extensions: Vec<String> =
+                picture::EXTENSIONS.iter().flat_map(|ext| [ext.to_string(), ext.to_uppercase()]).collect();
+            let path = rfd::FileDialog::new().set_title(title).add_filter(filter, &extensions).pick_file()?;
+            Some(picture::read_file(&path).and_then(|bytes| picture::prepare_file(&bytes)))
+        });
+    }
+
+    /// Ctrl+V in the message box. Says whether the clipboard held a picture,
+    /// which is then not pasted as text.
+    #[cfg(not(target_os = "android"))]
+    fn paste_photo(&mut self) -> bool {
+        let Some(found) = color::clipboard_picture() else { return false };
+        if self.may_send_photo() {
+            self.prepare_photo(move || {
+                Some(match found {
+                    color::Picture::File(path) => {
+                        picture::read_file(&path).and_then(|bytes| picture::prepare_file(&bytes))
+                    }
+                    color::Picture::Pixels { width, height, rgba } => picture::prepare_pixels(width, height, rgba),
+                })
+            });
+        }
+        true
+    }
+
+    /// Gets a picture ready off the UI thread and shows what will be sent.
+    /// `None` is a dialog closed without choosing.
+    fn prepare_photo(&mut self, work: impl FnOnce() -> Option<anyhow::Result<picture::Prepared>> + Send + 'static) {
+        self.ui.set_photo_busy(true);
+        in_background(
+            move || work().map(|made| made.map(|photo| (picture::decode(&photo.bytes), photo))),
+            |state, made| {
+                state.ui.set_photo_busy(false);
+                match made {
+                    None => {}
+                    Some(Ok((pixels, photo))) => {
+                        state.ui.set_viewed_photo(pixels.map(slint::Image::from_rgba8).unwrap_or_default());
+                        state.ui.set_viewed_outgoing(true);
+                        state.ui.set_viewer_open(true);
+                        state.viewed = Some(Viewed::Outgoing(photo));
+                    }
+                    Some(Err(err)) => state.push_alert(tr!("Could not open the photo: {err:#}",
+                        "Не удалось открыть фото: {err:#}",
+                        "Не вдалося відкрити фото: {err:#}",
+                        "Fotografiju nije moguće otvoriti: {err:#}")),
+                }
+            },
+        );
+    }
+
+    fn send_viewed_photo(&mut self) {
+        let Some(Viewed::Outgoing(photo)) = self.viewed.take() else { return };
+        self.close_viewer();
+        if !self.may_send_photo() {
+            return;
+        }
+        let line = PhotoRef { hash: photos::hash(&photo.bytes), width: photo.width, height: photo.height };
+        // Before the line: somebody quick may ask for it straight away.
+        let _ = self.cmd_tx.send(NetCommand::OfferPhoto { bytes: photo.bytes });
+        self.send_line(line.encode());
+        let _ = self.cmd_tx.send(NetCommand::FetchPhoto { photo: line });
+    }
+
+    fn close_viewer(&mut self) {
+        self.viewed = None;
+        self.ui.set_viewer_open(false);
+        self.ui.set_viewed_photo(slint::Image::default());
+    }
+
+    /// Opens a photo from the chat, or asks for it again where nobody had it.
+    fn photo_clicked(&mut self, line: &str) {
+        let Some(photo) = PhotoRef::parse(line) else { return };
+        let mut shown = slint::Image::default();
+        for index in 0..self.messages.row_count() {
+            let Some(mut row) = self.messages.row_data(index) else { continue };
+            if row.photo_line != line {
+                continue;
+            }
+            if row.photo_state == PHOTO_SHOWN {
+                shown = row.photo.clone();
+            } else {
+                row.photo_state = PHOTO_LOADING;
+                self.messages.set_row_data(index, row);
+            }
+        }
+        if shown.size().width > 0 {
+            // The small one until the full one has been read.
+            self.ui.set_viewed_photo(shown);
+            self.ui.set_viewed_outgoing(false);
+            self.ui.set_viewer_open(true);
+            self.viewed = Some(Viewed::Sent(photo, None));
+        }
+        let _ = self.cmd_tx.send(NetCommand::FetchPhoto { photo });
+    }
+
+    /// A photo has come, or nobody had it.
+    fn photo_fetched(&mut self, hash: photos::Hash, bytes: Option<Arc<Vec<u8>>>) {
+        if let Some(bytes) = &bytes
+            && let Some(Viewed::Sent(photo, kept)) = &mut self.viewed
+            && photo.hash == hash
+        {
+            *kept = Some(bytes.clone());
+            let full = bytes.clone();
+            in_background(
+                move || picture::decode(&full),
+                move |state, pixels| {
+                    let open = matches!(&state.viewed, Some(Viewed::Sent(photo, _)) if photo.hash == hash);
+                    if let Some(pixels) = pixels.filter(|_| open) {
+                        state.ui.set_viewed_photo(slint::Image::from_rgba8(pixels));
+                    }
+                },
+            );
+        }
+        in_background(
+            move || bytes.and_then(|bytes| picture::thumbnail(&bytes, THUMBNAIL_SIDE)),
+            move |state, pixels| {
+                let image = pixels.map(slint::Image::from_rgba8);
+                let mut shown = 0;
+                // Newest first, so that it is the old ones that are let go.
+                for index in (0..state.messages.row_count()).rev() {
+                    let Some(mut row) = state.messages.row_data(index) else { continue };
+                    if row.photo_state == PHOTO_NONE {
+                        continue;
+                    }
+                    let ours = PhotoRef::parse(&row.photo_line).is_some_and(|photo| photo.hash == hash);
+                    let had = row.photo_state == PHOTO_SHOWN;
+                    if ours && !had {
+                        row.photo_state = if image.is_some() { PHOTO_SHOWN } else { PHOTO_MISSING };
+                        row.photo = image.clone().unwrap_or_default();
+                    }
+                    if row.photo_state == PHOTO_SHOWN {
+                        shown += 1;
+                        if shown > MAX_SHOWN_PHOTOS {
+                            row.photo_state = PHOTO_MISSING;
+                            row.photo = slint::Image::default();
+                        }
+                    }
+                    if had != (row.photo_state == PHOTO_SHOWN) || ours {
+                        state.messages.set_row_data(index, row);
+                    }
+                }
+                state.queue_scroll();
+            },
+        );
+    }
+
+    fn save_viewed_photo(&mut self) {
+        let Some(Viewed::Sent(photo, Some(bytes))) = &self.viewed else { return };
+        let name = format!("cdb-{}.jpg", &photo.encode()[7..15]);
+        let bytes = bytes.clone();
+        in_background(
+            move || {
+                #[cfg(target_os = "android")]
+                return Some(android::save_photo(&name, &bytes));
+                #[cfg(not(target_os = "android"))]
+                {
+                    let path = rfd::FileDialog::new().set_file_name(name).save_file()?;
+                    Some(std::fs::write(path, bytes.as_slice()).map_err(anyhow::Error::from))
+                }
+            },
+            |state, saved| {
+                if cfg!(target_os = "android") && matches!(saved, Some(Ok(()))) {
+                    state.push_system(tr!("The photo is in the gallery.", "Фото сохранено в галерею.", "Фото збережено до галереї.", "Fotografija je sačuvana u galeriji."));
+                }
+                if let Some(Err(err)) = saved {
+                    state.push_alert(tr!("Could not save the photo: {err}",
+                        "Не удалось сохранить фото: {err}",
+                        "Не вдалося зберегти фото: {err}",
+                        "Fotografiju nije moguće sačuvati: {err}"));
+                }
+            },
+        );
+    }
+
+    /// The root has said something new about a group.
+    fn policy_heard(&mut self, topic: String, policy: String) {
+        let photos = serde_json::from_str::<admin::Policy>(&policy).is_ok_and(|policy| policy.photos);
+        self.group_policies.retain(|(known, _)| *known != topic);
+        self.group_policies.push((topic, policy));
+        self.save_config();
+        if photos != self.ui.get_photos_allowed() {
+            self.push_system(if photos {
+                tr!("Photos are allowed in this group now.", "В этой группе теперь можно отправлять фото.", "У цій групі тепер можна надсилати фото.", "U ovoj grupi je sada dozvoljeno slanje fotografija.")
+            } else {
+                tr!("Photos are no longer allowed in this group.", "В этой группе больше нельзя отправлять фото.", "У цій групі більше не можна надсилати фото.", "U ovoj grupi više nije dozvoljeno slanje fotografija.")
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Registering an administration site (see src/link.rs)
+    // ---------------------------------------------------------------
+
+    fn link_requested(&mut self, asked: Option<(iroh::PublicKey, bool)>) {
+        let Some((site, appointed)) = asked else {
+            self.link_site = None;
+            self.ui.set_link_dialog_open(false);
+            return;
+        };
+        // Somebody who is no administrator has no use for one, and is not to
+        // be bothered by strangers either.
+        if !self.is_admin() && !appointed {
+            let _ = self.cmd_tx.send(NetCommand::RefuseLink { not_admin: true });
+            return;
+        }
+        let code = short_id(&site.to_string());
+        self.ui.set_link_dialog_text(tr!(
+            "CSAP {code} says it is yours. Allow it only if you have just entered your Peer ID there and it shows the same code.",
+            "CSAP {code} хочет зарегистрироваться на вас. Подтвердите, только если вы сейчас сами ввели там свой Peer ID и код на странице такой же.",
+            "CSAP {code} хоче зареєструватися на вас. Підтвердьте, лише якщо ви щойно самі ввели там свій Peer ID і код на сторінці такий самий.",
+            "CSAP {code} želi da se registruje na vas. Potvrdite samo ako ste upravo sami uneli svoj Peer ID tamo i kod na stranici je isti."
+        ).into());
+        self.link_site = Some(site);
+        self.ui.set_link_dialog_open(true);
+        raise_and_focus(&self.ui, self.focus.as_ref(), 0);
+    }
+
+    fn answer_link(&mut self, yes: bool) {
+        self.ui.set_link_dialog_open(false);
+        let Some(site) = self.link_site.take() else { return };
+        let _ = self.cmd_tx.send(if yes {
+            NetCommand::AcceptLink { site }
+        } else {
+            NetCommand::RefuseLink { not_admin: false }
+        });
+        if yes {
+            let code = short_id(&site.to_string());
+            self.push_system(tr!("CSAP {code} is registered to you.", "CSAP {code} зарегистрирован на вас.", "CSAP {code} зареєстровано на вас.", "CSAP {code} je registrovan na vas."));
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Updating on the root's order
+    // ---------------------------------------------------------------
+
+    fn countdown_text(left: u32) -> String {
+        if left == 0 {
+            return tr!("An administrator is updating everybody.", "Администратор обновляет всех.", "Адміністратор оновлює всіх.", "Administrator ažurira sve.");
+        }
+        tr!("An administrator is updating everybody. Restarting in {left}...",
+            "Администратор обновляет всех. Обновление начнётся через {left}...",
+            "Адміністратор оновлює всіх. Оновлення почнеться через {left}...",
+            "Administrator ažurira sve. Ažuriranje počinje za {left}...")
+    }
+
+    fn start_countdown(&mut self) {
+        if self.countdown.is_some() {
+            return;
+        }
+        self.countdown = Some(FORCED_UPDATE_SECONDS);
+        // The window is about to go, so it says so wherever the user is.
+        self.ui.set_active_tab(0);
+        self.ui.invoke_chat_pin_bottom();
+        self.push_alert(Self::countdown_text(FORCED_UPDATE_SECONDS));
+        self.countdown_timer.start(slint::TimerMode::Repeated, Duration::from_secs(1), || {
+            with_state(AppState::count_down);
+        });
+    }
+
+    /// One second less, on the line that is already there.
+    fn count_down(&mut self) {
+        let Some(left) = self.countdown else { return };
+        let old = Self::countdown_text(left);
+        let left = left.saturating_sub(1);
+        let text = Self::countdown_text(left);
+        let row = (0..self.messages.row_count())
+            .rev()
+            .find_map(|index| self.messages.row_data(index).filter(|row| row.raw == old.as_str()).map(|row| (index, row)));
+        if let Some((index, mut row)) = row {
+            row.body = markdown::build_line(&row.author, ALERT_COLOR, &text, true, &markdown::Room::NONE).body;
+            row.text = text.clone().into();
+            row.raw = text.into();
+            self.messages.set_row_data(index, row);
+        }
+        if left > 0 {
+            self.countdown = Some(left);
+            return;
+        }
+        self.countdown = None;
+        self.countdown_timer.stop();
+        self.forced_update();
+    }
+
+    fn forced_update(&mut self) {
+        // A release would take the key's place, and there is no other copy.
+        if admin::is_root() {
+            self.push_system(tr!("This is the root build: it is not updated by order.",
+                "Это root-сборка: по команде она не обновляется.",
+                "Це root-збірка: за командою вона не оновлюється.",
+                "Ovo je root verzija: ne ažurira se po komandi."));
+            return;
+        }
+        self.update_forced = true;
+        if self.ui.get_update_ready() {
+            self.restart_into_update();
+        } else {
+            // Does nothing if a check or a download is already running, which
+            // then ends the way this one would.
+            self.start_update_check(true);
+        }
     }
 
     /// Plays the ping sound for a line somebody else wrote, if it pinged
@@ -566,7 +1087,7 @@ impl AppState {
             let _ = slint::invoke_from_event_loop(move || {
                 let state = APP.with(|cell| cell.borrow().clone());
                 if let Some(state) = state {
-                    let text = tr!("Could not play the sound: {why}", "Не удалось воспроизвести звук: {why}", "Не вдалося відтворити звук: {why}");
+                    let text = tr!("Could not play the sound: {why}", "Не удалось воспроизвести звук: {why}", "Не вдалося відтворити звук: {why}", "Zvuk nije moguće pustiti: {why}");
                     state.borrow().ui.set_sound_status(text.into());
                 }
             });
@@ -590,7 +1111,7 @@ impl AppState {
     fn choose_sound_file(&mut self) {
         in_background(
             || {
-                android::allow_audio_files()?;
+                android::allow_files(android::Media::Audio)?;
                 android::audio_files()
             },
             |state, files| {
@@ -640,7 +1161,7 @@ impl AppState {
         match added {
             Ok(id) => self.pick_sound(id),
             Err(err) => {
-                let text = tr!("Could not add the sound: {err:#}", "Не удалось добавить звук: {err:#}", "Не вдалося додати звук: {err:#}");
+                let text = tr!("Could not add the sound: {err:#}", "Не удалось добавить звук: {err:#}", "Не вдалося додати звук: {err:#}", "Zvuk nije moguće dodati: {err:#}");
                 self.ui.set_sound_status(text.into());
             }
         }
@@ -648,8 +1169,8 @@ impl AppState {
 
     #[cfg(not(target_os = "android"))]
     fn choose_sound_file(&mut self) {
-        let title = tr!("Choose a sound", "Выберите звук", "Виберіть звук");
-        let filter = tr!("Sounds", "Звуки", "Звуки");
+        let title = tr!("Choose a sound", "Выберите звук", "Виберіть звук", "Izaberite zvuk");
+        let filter = tr!("Sounds", "Звуки", "Звуки", "Zvukovi");
         in_background(
             move || {
                 // Upper case too: the filter is matched exactly on Linux.
@@ -687,7 +1208,7 @@ impl AppState {
         i18n::set_language(code);
         self.show_language();
         if self.room.is_none() {
-            self.ui.set_room(tr!("none", "нет", "немає").into());
+            self.ui.set_room(tr!("none", "нет", "немає", "nema").into());
         }
         self.ui.set_hotkey_status(self.binds.status().message().into());
         self.ui.set_sound_status("".into());
@@ -695,7 +1216,7 @@ impl AppState {
             self.ui.set_update_status("".into());
         }
         if let Some(found) = &self.pending_update {
-            self.ui.set_update_version(tr!("version {}", "версию {}", "версію {}", found.version).into());
+            self.ui.set_update_version(tr!("version {}", "версию {}", "версію {}", "verziju {}", found.version).into());
         }
         // The connection line belongs to the network task, which rewrites it
         // in the new language the next time it looks (a second or so).
@@ -943,7 +1464,7 @@ impl AppState {
                     self.set_room(net::room_or_none(Some(&room)));
                     self.clear_peers();
                     let short = short_id(&node_id);
-                    self.push_system(tr!("Your Peer ID: {short}", "Ваш Peer ID: {short}", "Ваш Peer ID: {short}"));
+                    self.push_system(tr!("Your Peer ID: {short}", "Ваш Peer ID: {short}", "Ваш Peer ID: {short}", "Vaš Peer ID: {short}"));
                 }
                 NetEvent::StatusChanged { online, status_text } => {
                     self.ui.set_online(online);
@@ -972,14 +1493,14 @@ impl AppState {
                     // back to afterwards.
                     self.remember_group(&room);
                     self.set_room(Some(room.clone()));
-                    self.push_system(tr!("Joined group '{room}'", "Вы вошли в группу «{room}»", "Ви увійшли до групи «{room}»"));
+                    self.push_system(tr!("Joined group '{room}'", "Вы вошли в группу «{room}»", "Ви увійшли до групи «{room}»", "Ušli ste u grupu „{room}”"));
                 }
                 NetEvent::RoomLeft => {
                     let left = self.room.clone();
                     self.set_room(None);
                     self.clear_peers();
                     if let Some(room) = left {
-                        self.push_system(tr!("Left group '{room}'", "Вы вышли из группы «{room}»", "Ви вийшли з групи «{room}»"));
+                        self.push_system(tr!("Left group '{room}'", "Вы вышли из группы «{room}»", "Ви вийшли з групи «{room}»", "Izašli ste iz grupe „{room}”"));
                     }
                     self.push_alert(no_group_notice());
                 }
@@ -999,6 +1520,18 @@ impl AppState {
                 NetEvent::SystemMessage(msg) => {
                     self.push_system(msg);
                 }
+                NetEvent::HiddenNick { author_id, nickname } => {
+                    if nickname.is_empty() {
+                        self.hidden_nicks.remove(&author_id);
+                    } else {
+                        self.hidden_nicks.insert(author_id.clone(), nickname);
+                    }
+                    self.refresh_hidden_nick(&author_id);
+                }
+                NetEvent::PhotosAllowed(allowed) => self.ui.set_photos_allowed(allowed),
+                NetEvent::PolicyHeard { topic, policy } => self.policy_heard(topic, policy),
+                NetEvent::PhotoFetched { hash, bytes } => self.photo_fetched(hash, bytes),
+                NetEvent::LinkRequested(asked) => self.link_requested(asked),
             }
         }
     }
@@ -1056,21 +1589,23 @@ impl AppState {
     /// would obey, whatever it sends (see `src/admin.rs`).
     fn send_admin_order(&mut self, action: AdminAction) {
         if !self.is_admin() {
-            self.push_alert(tr!("You are not an administrator.", "Вы не администратор.", "Ви не адміністратор."));
+            self.push_alert(tr!("You are not an administrator.", "Вы не администратор.", "Ви не адміністратор.", "Niste administrator."));
             return;
         }
         if action.requires_root() && !admin::is_root() {
             self.push_alert(
                 tr!("Only the root administrator can appoint or remove administrators.",
                     "Назначать и снимать администраторов может только главный администратор (root).",
-                    "Призначати й знімати адміністраторів може лише головний адміністратор (root)."),
+                    "Призначати й знімати адміністраторів може лише головний адміністратор (root).",
+                    "Samo glavni administrator (root) može da postavlja i uklanja administratore."),
             );
             return;
         }
         if self.room.is_none() {
             self.push_alert(tr!("You are not in a group - the order was not given.",
                 "Вы не в группе, команда не отправлена.",
-                "Ви не в групі, команду не надіслано."));
+                "Ви не в групі, команду не надіслано.",
+                "Niste u grupi, komanda nije poslata."));
             return;
         }
         let _ = self.cmd_tx.send(NetCommand::AdminOrder {
@@ -1116,11 +1651,17 @@ impl AppState {
                 if nickname.is_empty() {
                     self.push_alert(tr!("A nickname cannot be empty - nobody was renamed.",
                         "Ник не может быть пустым, никто не переименован.",
-                        "Нік не може бути порожнім, нікого не перейменовано."));
+                        "Нік не може бути порожнім, нікого не перейменовано.",
+                        "Nadimak ne može biti prazan, niko nije preimenovan."));
                     return;
                 }
                 AdminAction::SetNickname { target, nickname }
             }
+            // Nothing typed takes it off.
+            PendingAdmin::HiddenNick { target } => AdminAction::SetHiddenNick {
+                target,
+                nickname: net::sanitize_line(&text, net::MAX_NICKNAME_CHARS),
+            },
             // A reason is worth having and never required: a timeout with
             // nothing typed is still a timeout.
             PendingAdmin::Timeout { target, seconds } => AdminAction::Timeout {
@@ -1145,13 +1686,14 @@ impl AppState {
     fn apply_admin(&mut self, action: AdminAction, targets_me: bool, target_label: &str) {
         // "you" where the order names the reader, so a line about them is
         // not written in the third person.
-        let who = if targets_me { tr!("you", "вас", "вас") } else { target_label.to_string() };
+        let who = if targets_me { tr!("you", "вас", "вас", "vas") } else { target_label.to_string() };
         match action {
             AdminAction::DeleteMessage { mid } => {
                 if self.delete_message(&mid) {
                     self.push_system(tr!("A message was deleted by an administrator.",
                         "Администратор удалил сообщение.",
-                        "Адміністратор видалив повідомлення."));
+                        "Адміністратор видалив повідомлення.",
+                        "Administrator je obrisao poruku."));
                 }
             }
             AdminAction::SetNickname { nickname, .. } => {
@@ -1165,29 +1707,62 @@ impl AppState {
                     self.push_alert(tr!(
                         "An administrator changed your nickname to '{nickname}'.",
                             "Администратор сменил ваш ник на «{nickname}».",
-                            "Адміністратор змінив ваш нік на «{nickname}»."
+                            "Адміністратор змінив ваш нік на «{nickname}».",
+                            "Administrator vam je promenio nadimak u „{nickname}”."
                     ));
                 } else {
                     self.push_system(tr!(
                         "An administrator changed {who}'s nickname to '{nickname}'.",
                             "Администратор сменил ник {who} на «{nickname}».",
-                            "Адміністратор змінив нік {who} на «{nickname}»."
+                            "Адміністратор змінив нік {who} на «{nickname}».",
+                            "Administrator je promenio nadimak za {who} u „{nickname}”."
                     ));
                 }
             }
+            AdminAction::SetHiddenNick { nickname, .. } => {
+                if targets_me {
+                    self.ui.set_hidden_nick(nickname.clone().into());
+                    self.save_config();
+                    self.send_announce();
+                    self.refresh_hidden_nick(&self.ui.get_peer_id());
+                }
+                let text = match (targets_me, nickname.is_empty()) {
+                    (true, false) => tr!("An administrator changed your hidden nickname to '{nickname}'.",
+                        "Администратор сменил ваш скрытый ник на «{nickname}».",
+                        "Адміністратор змінив ваш прихований нік на «{nickname}».",
+                        "Administrator vam je promenio skriveni nadimak u „{nickname}”."),
+                    (true, true) => tr!("An administrator removed your hidden nickname.",
+                        "Администратор убрал ваш скрытый ник.",
+                        "Адміністратор прибрав ваш прихований нік.",
+                        "Administrator vam je uklonio skriveni nadimak."),
+                    (false, false) => tr!("An administrator changed {who}'s hidden nickname to '{nickname}'.",
+                        "Администратор сменил скрытый ник {who} на «{nickname}».",
+                        "Адміністратор змінив прихований нік {who} на «{nickname}».",
+                        "Administrator je promenio skriveni nadimak za {who} u „{nickname}”."),
+                    (false, true) => tr!("An administrator removed {who}'s hidden nickname.",
+                        "Администратор убрал скрытый ник {who}.",
+                        "Адміністратор прибрав прихований нік {who}.",
+                        "Administrator je uklonio skriveni nadimak za {who}."),
+                };
+                if targets_me { self.push_alert(text) } else { self.push_system(text) }
+            }
+            AdminAction::ForceUpdate {} => self.start_countdown(),
             AdminAction::SetNickColor { color, .. } => {
                 if targets_me {
+
                     self.ui.set_nick_color(u32_to_color(color));
                     self.save_config();
                     self.send_announce();
                     self.push_alert(tr!("An administrator changed the colour of your nickname.",
                         "Администратор сменил цвет вашего ника.",
-                        "Адміністратор змінив колір вашого ніка."));
+                        "Адміністратор змінив колір вашого ніка.",
+                        "Administrator vam je promenio boju nadimka."));
                 } else {
                     self.push_system(tr!(
                         "An administrator changed the colour of {who}'s nickname.",
                             "Администратор сменил цвет ника {who}.",
-                            "Адміністратор змінив колір ніка {who}."
+                            "Адміністратор змінив колір ніка {who}.",
+                            "Administrator je promenio boju nadimka za {who}."
                     ));
                 }
             }
@@ -1196,7 +1771,7 @@ impl AppState {
                 // the line says the same thing the pill will.
                 let named = admin::role(role);
                 let what = named
-                    .map(|role| tr!("the role {} ({})", "роль «{}» ({})", "роль «{}» ({})", role.label(), role.tag))
+                    .map(|role| tr!("the role {} ({})", "роль «{}» ({})", "роль «{}» ({})", "ulogu „{}” ({})", role.label(), role.tag))
                     .unwrap_or_default();
                 if targets_me {
                     // Applied at the source, exactly as a nickname is: the
@@ -1206,16 +1781,16 @@ impl AppState {
                     self.save_config();
                     self.send_announce();
                     match named {
-                        Some(_) => self.push_alert(tr!("An administrator gave you {what}.", "Администратор выдал вам {what}.", "Адміністратор видав вам {what}.")),
-                        None => self.push_alert(tr!("An administrator took your role away.", "Администратор снял с вас роль.", "Адміністратор зняв з вас роль.")),
+                        Some(_) => self.push_alert(tr!("An administrator gave you {what}.", "Администратор выдал вам {what}.", "Адміністратор видав вам {what}.", "Administrator vam je dao {what}.")),
+                        None => self.push_alert(tr!("An administrator took your role away.", "Администратор снял с вас роль.", "Адміністратор зняв з вас роль.", "Administrator vam je oduzeo ulogu.")),
                     }
                 } else {
                     match named {
                         Some(_) => self.push_system(tr!(
-                            "An administrator gave {who} {what}.", "Администратор выдал {who} {what}.", "Адміністратор видав {who} {what}."
+                            "An administrator gave {who} {what}.", "Администратор выдал {who} {what}.", "Адміністратор видав {who} {what}.", "Administrator je korisniku {who} dao {what}."
                         )),
                         None => self.push_system(tr!(
-                            "An administrator took {who}'s role away.", "Администратор снял роль с {who}.", "Адміністратор зняв роль з {who}."
+                            "An administrator took {who}'s role away.", "Администратор снял роль с {who}.", "Адміністратор зняв роль з {who}.", "Administrator je korisniku {who} oduzeo ulogu."
                         )),
                     }
                 }
@@ -1227,7 +1802,7 @@ impl AppState {
                 let because = if reason.is_empty() {
                     String::new()
                 } else {
-                    tr!(" Reason: {reason}", " Причина: {reason}", " Причина: {reason}")
+                    tr!(" Reason: {reason}", " Причина: {reason}", " Причина: {reason}", " Razlog: {reason}")
                 };
                 if targets_me {
                     self.admin_timeout = Some(AdminTimeout {
@@ -1239,13 +1814,15 @@ impl AppState {
                         "An administrator timed you out ({how_long}). You cannot send \
                          messages until it ends.{because}",
                             "Администратор выдал вам тайм-аут ({how_long}). До его окончания вы не можете писать.{because}",
-                            "Адміністратор видав вам тайм-аут ({how_long}). До його завершення ви не можете писати.{because}"
+                            "Адміністратор видав вам тайм-аут ({how_long}). До його завершення ви не можете писати.{because}",
+                            "Administrator vam je dao tajm-aut ({how_long}). Dok traje, ne možete da pišete.{because}"
                     ));
                 } else {
                     self.push_system(tr!(
                         "An administrator timed {who} out ({how_long}).{because}",
                             "Администратор выдал {who} тайм-аут ({how_long}).{because}",
-                            "Адміністратор видав {who} тайм-аут ({how_long}).{because}"
+                            "Адміністратор видав {who} тайм-аут ({how_long}).{because}",
+                            "Administrator je korisniku {who} dao tajm-aut ({how_long}).{because}"
                     ));
                 }
             }
@@ -1256,10 +1833,10 @@ impl AppState {
                 let key = cert.key.clone();
                 self.revoked_admins.retain(|id| *id != key);
                 let how_long = if cert.expires == admin::CERT_UNTIL_REVOKED {
-                    tr!("until it is revoked", "до отзыва", "до відкликання").to_string()
+                    tr!("until it is revoked", "до отзыва", "до відкликання", "do opoziva").to_string()
                 } else {
                     tr!(
-                        "for {}", "на {}", "на {}",
+                        "for {}", "на {}", "на {}", "na {}",
                         admin::duration_label(
                             (cert.expires.saturating_sub(cert.issued)) / 1000
                         )
@@ -1274,11 +1851,12 @@ impl AppState {
                         "You were made an administrator {how_long}. Right-click a \
                          message for the Admin panel.",
                             "Вас назначили администратором ({how_long}). Панель администратора открывается правой кнопкой мыши по сообщению.",
-                            "Вас призначили адміністратором ({how_long}). Панель адміністратора відкривається правою кнопкою миші на повідомленні."
+                            "Вас призначили адміністратором ({how_long}). Панель адміністратора відкривається правою кнопкою миші на повідомленні.",
+                            "Postavljeni ste za administratora ({how_long}). Administratorski panel se otvara desnim klikom na poruku."
                     ));
                 } else {
                     self.push_system(tr!(
-                        "{} was made an administrator {how_long}.", "{} теперь администратор ({how_long}).", "{} тепер адміністратор ({how_long}).",
+                        "{} was made an administrator {how_long}.", "{} теперь администратор ({how_long}).", "{} тепер адміністратор ({how_long}).", "{} je sada administrator ({how_long}).",
                         cert.name
                     ));
                 }
@@ -1291,7 +1869,7 @@ impl AppState {
                 let because = if reason.is_empty() {
                     String::new()
                 } else {
-                    tr!(" Reason: {reason}", " Причина: {reason}", " Причина: {reason}")
+                    tr!(" Reason: {reason}", " Причина: {reason}", " Причина: {reason}", " Razlog: {reason}")
                 };
                 if targets_me {
                     self.admin_cert = None;
@@ -1303,20 +1881,23 @@ impl AppState {
                             "An order removed your appointment, which the root \
                              administrator does not have.{because}",
                                 "Пришла команда снять вас с должности, но у главного администратора её и нет.{because}",
-                                "Надійшла команда зняти вас з посади, але головний адміністратор її й не має.{because}"
+                                "Надійшла команда зняти вас з посади, але головний адміністратор її й не має.{because}",
+                                "Stigla je komanda da se razrešite dužnosti, ali glavni administrator je i nema.{because}"
                         ));
                     } else {
                         self.push_alert(tr!(
                             "You are no longer an administrator.{because}",
                                 "Вы больше не администратор.{because}",
-                                "Ви більше не адміністратор.{because}"
+                                "Ви більше не адміністратор.{because}",
+                                "Više niste administrator.{because}"
                         ));
                     }
                 } else {
                     self.push_system(tr!(
                         "{who} is no longer an administrator.{because}",
                             "{who} больше не администратор.{because}",
-                            "{who} більше не адміністратор.{because}"
+                            "{who} більше не адміністратор.{because}",
+                            "{who} više nije administrator.{because}"
                     ));
                 }
                 self.save_config();
@@ -1327,20 +1908,22 @@ impl AppState {
                 let because = if reason.is_empty() {
                     String::new()
                 } else {
-                    tr!(" Reason: {reason}", " Причина: {reason}", " Причина: {reason}")
+                    tr!(" Reason: {reason}", " Причина: {reason}", " Причина: {reason}", " Razlog: {reason}")
                 };
                 if targets_me {
                     self.admin_timeout = None;
                     self.push_system(tr!(
                         "An administrator lifted your timeout.{because}",
                             "Администратор снял ваш тайм-аут.{because}",
-                            "Адміністратор зняв ваш тайм-аут.{because}"
+                            "Адміністратор зняв ваш тайм-аут.{because}",
+                            "Administrator vam je skinuo tajm-aut.{because}"
                     ));
                 } else {
                     self.push_system(tr!(
                         "An administrator lifted {who}'s timeout.{because}",
                             "Администратор снял тайм-аут с {who}.{because}",
-                            "Адміністратор зняв тайм-аут з {who}.{because}"
+                            "Адміністратор зняв тайм-аут з {who}.{because}",
+                            "Administrator je korisniku {who} skinuo tajm-aut.{because}"
                     ));
                 }
             }
@@ -1425,6 +2008,7 @@ impl AppState {
             cert: self.admin_cert.as_ref().map(admin::encode_cert),
             revoked: self.revoked_admins.clone(),
         });
+        let _ = self.cmd_tx.send(NetCommand::RestorePolicies { policies: self.group_policies.clone() });
         self.refresh_admin_rights();
     }
 
@@ -1488,7 +2072,7 @@ impl AppState {
             return;
         }
         self.ui.set_update_busy(true);
-        self.update_progress(&tr!("Asking GitHub for the newest build...", "Проверяем новую версию на GitHub...", "Перевіряємо нову версію на GitHub..."));
+        self.update_progress(&tr!("Asking GitHub for the newest build...", "Проверяем новую версию на GitHub...", "Перевіряємо нову версію на GitHub...", "Proveravamo najnoviju verziju na GitHub-u..."));
         let prerelease = self.ui.get_update_prerelease();
         let auto_install = self.ui.get_auto_update_install();
 
@@ -1496,12 +2080,17 @@ impl AppState {
             move || update::check(prerelease),
             move |state, found| {
                 state.ui.set_update_busy(false);
+                // Asked for by the root in the meantime, perhaps.
+                let forced = state.update_forced;
+                let manual = manual || forced;
                 match found {
                     Ok(None) => {
+                        state.update_forced = false;
                         let text = tr!(
                             "Up to date: version {} is the newest there is.",
                                 "Обновлений нет: {} — самая новая версия.",
                                 "Оновлень немає: {} — найновіша версія.",
+                                "Nema ažuriranja: {} je najnovija verzija.",
                             update::CURRENT_VERSION
                         );
                         if manual {
@@ -1512,8 +2101,8 @@ impl AppState {
                     }
                     Ok(Some(found)) => {
                         state.ui.set_update_available(true);
-                        state.ui.set_update_version(tr!("version {}", "версию {}", "версію {}", found.version).into());
-                        state.update_note(tr!("Update: {}.", "Обновление: {}.", "Оновлення: {}.", found.summary()));
+                        state.ui.set_update_version(tr!("version {}", "версию {}", "версію {}", "verziju {}", found.version).into());
+                        state.update_note(tr!("Update: {}.", "Обновление: {}.", "Оновлення: {}.", "Ažuriranje: {}.", found.summary()));
                         // The chat gets the short version; the line in
                         // Settings has room for what the release says it is.
                         state.update_progress(&found.details());
@@ -1521,15 +2110,13 @@ impl AppState {
                         // The whole point of the "install without asking"
                         // switch: the check runs into the download, and the
                         // user is told what happened rather than asked.
-                        // Android still puts up its own dialog at the end of
-                        // it, so "without asking" is never the whole truth
-                        // on a phone, and says so in Settings.
-                        if auto_install {
+                        if auto_install || forced {
                             state.start_update_download();
                         }
                     }
                     Err(err) => {
-                        let text = tr!("Could not check for updates: {err:#}", "Не удалось проверить обновления: {err:#}", "Не вдалося перевірити оновлення: {err:#}");
+                        state.update_forced = false;
+                        let text = tr!("Could not check for updates: {err:#}", "Не удалось проверить обновления: {err:#}", "Не вдалося перевірити оновлення: {err:#}", "Provera ažuriranja nije uspela: {err:#}");
                         if manual {
                             state.update_warn(text);
                         } else {
@@ -1550,7 +2137,8 @@ impl AppState {
         let Some(found) = self.pending_update.clone() else {
             self.update_warn(tr!("There is nothing to install - check for updates first.",
                 "Устанавливать нечего, сначала проверьте обновления.",
-                "Встановлювати нічого, спершу перевірте оновлення."));
+                "Встановлювати нічого, спершу перевірте оновлення.",
+                "Nema šta da se instalira, prvo proverite ažuriranja."));
             return;
         };
         // Asked before the download rather than after it: a phone that has
@@ -1559,7 +2147,8 @@ impl AppState {
         // somebody's mobile data.
         if let Err(err) = update::can_replace_self() {
             self.ui.set_update_blocked(true);
-            self.update_warn(tr!("{err:#} The release is at {}", "{err:#} Релиз лежит здесь: {}", "{err:#} Реліз лежить тут: {}", found.page_url));
+            self.update_forced = false;
+            self.update_warn(tr!("{err:#} The release is at {}", "{err:#} Релиз лежит здесь: {}", "{err:#} Реліз лежить тут: {}", "{err:#} Izdanje je ovde: {}", found.page_url));
             return;
         }
         self.ui.set_update_blocked(false);
@@ -1572,11 +2161,12 @@ impl AppState {
 
         self.ui.set_update_busy(true);
         self.update_note(tr!(
-            "Fetching version {} ({})...", "Скачиваем версию {} ({})...", "Завантажуємо версію {} ({})...",
+            "Fetching version {} ({})...", "Скачиваем версию {} ({})...", "Завантажуємо версію {} ({})...", "Preuzimamo verziju {} ({})...",
             found.version, found.asset_name
         ));
 
         let version = found.version.to_string();
+        let forced = self.update_forced;
         in_background(
             move || {
                 // Progress is posted to the UI thread, so it is thinned out
@@ -1591,24 +2181,25 @@ impl AppState {
                     next_report = done + 1024 * 1024;
                     let text = if total > 0 {
                         tr!(
-                            "Fetching version {label}: {}% ({} of {})", "Скачиваем версию {label}: {}% ({} из {})", "Завантажуємо версію {label}: {}% ({} з {})",
+                            "Fetching version {label}: {}% ({} of {})", "Скачиваем версию {label}: {}% ({} из {})", "Завантажуємо версію {label}: {}% ({} з {})", "Preuzimamo verziju {label}: {}% ({} od {})",
                             done * 100 / total,
                             human_bytes(done),
                             human_bytes(total)
                         )
                     } else {
-                        tr!("Fetching version {label}: {} so far", "Скачиваем версию {label}: уже {}", "Завантажуємо версію {label}: вже {}", human_bytes(done))
+                        tr!("Fetching version {label}: {} so far", "Скачиваем версию {label}: уже {}", "Завантажуємо версію {label}: вже {}", "Preuzimamo verziju {label}: do sada {}", human_bytes(done))
                     };
                     post_update_progress(text);
                 })?;
-                update::install(&binary)
+                update::install(&binary, forced)
             },
             move |state, installed| match installed {
                 Ok(installed) => {
                     state.ui.set_update_busy(false);
                     state.ui.set_update_available(false);
                     state.ui.set_update_ready(true);
-                    state.ui.set_update_version(tr!("Version {version}", "Версия {version}", "Версія {version}").into());
+                    state.ui.set_update_version(tr!("Version {version}", "Версия {version}", "Версія {version}", "Verzija {version}").into());
+                    let mut restart = false;
                     match &installed {
                         // The phone: Android is putting its own question to
                         // the user, and whatever they answer never comes
@@ -1621,7 +2212,7 @@ impl AppState {
                             state.ui.set_update_ready(false);
                             state.ui.set_update_available(true);
                             if let Some(found) = &state.pending_update {
-                                let label = tr!("version {}", "версию {}", "версію {}", found.version);
+                                let label = tr!("version {}", "версию {}", "версію {}", "verziju {}", found.version);
                                 state.ui.set_update_version(label.into());
                             }
                             state.update_note(tr!(
@@ -1629,7 +2220,8 @@ impl AppState {
                                  Android is asking you to confirm the install - if you \
                                  agree, it replaces and closes CDB: open it again afterwards.",
                                     "Версия {version} скачана, подпись root верна. Android попросит подтвердить установку: если согласитесь, он заменит CDB и закроет его, после этого откройте его снова.",
-                                    "Версію {version} завантажено, підпис root правильний. Android попросить підтвердити встановлення: якщо погодитеся, він замінить CDB і закриє його, після цього відкрийте його знову."
+                                    "Версію {version} завантажено, підпис root правильний. Android попросить підтвердити встановлення: якщо погодитеся, він замінить CDB і закриє його, після цього відкрийте його знову.",
+                                    "Verzija {version} je preuzeta i potpisao ju je root. Android traži potvrdu instalacije: ako pristanete, zameniće i zatvoriti CDB, zatim ga ponovo otvorite."
                             ));
                         }
                         update::Installed::InPlace(_) => {
@@ -1638,15 +2230,23 @@ impl AppState {
                             state.update_note(tr!(
                                 "Version {version} is in place - restart to run it.",
                                     "Версия {version} установлена, перезапустите приложение.",
-                                    "Версію {version} встановлено, перезапустіть застосунок."
+                                    "Версію {version} встановлено, перезапустіть застосунок.",
+                                    "Verzija {version} je instalirana, pokrenite aplikaciju ponovo."
                             ));
+                            restart = state.update_forced;
                         }
                     }
                     state.installed_update = Some(installed);
+                    if restart {
+                        state.restart_into_update();
+                    } else {
+                        state.update_forced = false;
+                    }
                 }
                 Err(err) => {
+                    state.update_forced = false;
                     state.ui.set_update_busy(false);
-                    state.update_warn(tr!("Update failed: {err:#}", "Не удалось обновиться: {err:#}", "Не вдалося оновитися: {err:#}"));
+                    state.update_warn(tr!("Update failed: {err:#}", "Не удалось обновиться: {err:#}", "Не вдалося оновитися: {err:#}", "Ažuriranje nije uspelo: {err:#}"));
                 }
             },
         );
@@ -1675,12 +2275,14 @@ impl AppState {
         if !android::open_install_settings() {
             self.update_warn(tr!("Could not open the settings page - find CDB under \"Install unknown apps\".",
                 "Не удалось открыть настройки. Найдите CDB в разделе «Установка неизвестных приложений».",
-                "Не вдалося відкрити налаштування. Знайдіть CDB у розділі «Встановлення невідомих застосунків»."));
+                "Не вдалося відкрити налаштування. Знайдіть CDB у розділі «Встановлення невідомих застосунків».",
+                "Podešavanja nije moguće otvoriti, pronađite CDB u odeljku „Instaliranje nepoznatih aplikacija”."));
             return;
         }
         self.update_progress(&tr!("Allow CDB to install apps, then press Install again.",
             "Разрешите CDB устанавливать приложения и нажмите «Установить» ещё раз.",
-            "Дозвольте CDB встановлювати застосунки й натисніть «Встановити» ще раз."));
+            "Дозвольте CDB встановлювати застосунки й натисніть «Встановити» ще раз.",
+            "Dozvolite CDB-u da instalira aplikacije, pa ponovo pritisnite „Instaliraj”."));
     }
 
     /// Puts the release's page on the clipboard, for the copies that cannot
@@ -1691,7 +2293,7 @@ impl AppState {
             _ => format!("https://github.com/{}/releases/latest", update::REPO),
         };
         color::copy_to_clipboard(&link);
-        self.update_progress(&tr!("Copied: {link}", "Скопировано: {link}", "Скопійовано: {link}"));
+        self.update_progress(&tr!("Copied: {link}", "Скопировано: {link}", "Скопійовано: {link}", "Kopirano: {link}"));
     }
 
     /// Takes one message out of the chat, wherever it is in the history.
@@ -1744,6 +2346,7 @@ impl AppState {
                 "You can only change your Peer ID once per minute. Try again in {}s.",
                     "Менять Peer ID можно раз в минуту. Попробуйте через {} с.",
                     "Змінювати Peer ID можна раз на хвилину. Спробуйте через {} с.",
+                    "Peer ID možete da menjate jednom u minutu. Pokušajte ponovo za {} s.",
                 remaining.as_secs() + 1
             ));
             return;
@@ -1778,7 +2381,7 @@ impl AppState {
         if !text.is_empty() && parsed.is_none() {
             // Only reachable from a hand-edited config file; the recorder
             // can't produce an unparseable bind.
-            self.ui.set_hotkey_status(tr!("'{text}' is not a valid bind.", "«{text}» — недопустимое сочетание клавиш.", "«{text}» — неприпустиме сполучення клавіш.").into());
+            self.ui.set_hotkey_status(tr!("'{text}' is not a valid bind.", "«{text}» — недопустимое сочетание клавиш.", "«{text}» — неприпустиме сполучення клавіш.", "„{text}” nije ispravna prečica.").into());
             return;
         }
 
@@ -1796,7 +2399,8 @@ impl AppState {
                 self.ui
                     .set_hotkey_status(tr!("Hold Ctrl, Alt, Shift or Super too - a bare key can't be a global bind.",
                         "Зажмите также Ctrl, Alt, Shift или Super: одна клавиша не может быть глобальным сочетанием.",
-                        "Затисніть також Ctrl, Alt, Shift або Super: одна клавіша не може бути глобальним сполученням.").into());
+                        "Затисніть також Ctrl, Alt, Shift або Super: одна клавіша не може бути глобальним сполученням.",
+                        "Držite i Ctrl, Alt, Shift ili Super: jedan taster ne može biti globalna prečica.").into());
                 false
             }
             keybind::Capture::Bind(bind) => {
@@ -1821,7 +2425,8 @@ impl AppState {
                 let remaining = (until - now).as_secs() + 1;
                 self.push_system(tr!("You're sending messages too fast. Timeout: {remaining}s.",
                     "Вы пишете слишком быстро. Подождите {remaining} с.",
-                    "Ви пишете надто швидко. Зачекайте {remaining} с."));
+                    "Ви пишете надто швидко. Зачекайте {remaining} с.",
+                    "Pišete prebrzo. Sačekajte {remaining} s."));
                 return false;
             } else {
                 self.timeout_until = None;
@@ -1838,6 +2443,7 @@ impl AppState {
                 "You're sending messages too fast. Timeout: {}s.",
                     "Вы пишете слишком быстро. Подождите {} с.",
                     "Ви пишете надто швидко. Зачекайте {} с.",
+                    "Pišete prebrzo. Sačekajte {} s.",
                 RATE_LIMIT_TIMEOUT.as_secs()
             ));
             return false;
@@ -1898,6 +2504,7 @@ impl AppState {
                 "Message is too long ({typed} of {} characters). Nothing was sent.",
                     "Сообщение слишком длинное ({typed} из {} символов). Оно не отправлено.",
                     "Повідомлення задовге ({typed} з {} символів). Його не надіслано.",
+                    "Poruka je predugačka ({typed} od {} znakova). Nije poslata.",
                 net::MAX_MESSAGE_CHARS
             ));
             return;
@@ -1920,9 +2527,23 @@ impl AppState {
         // the sender is byte-for-byte the one everyone else receives.
         let text = net::sanitize_line(&text, net::MAX_TEXT_CHARS);
 
+        let sent = self.send_line(text);
+        self.clear_message_input();
+        if sent {
+            self.clear_reply();
+            self.leave_typing_mode();
+        }
+    }
+
+    /// Puts one finished line on the wire and in this client's own chat: what
+    /// the user typed, or a photo. Says whether it went out.
+    fn send_line(&mut self, text: String) -> bool {
+        if let Some(refusal) = self.admin_timeout_refusal() {
+            self.push_alert(refusal);
+            return false;
+        }
         if !self.register_send_and_check_rate_limit() {
-            self.clear_message_input();
-            return;
+            return false;
         }
 
         let author = self.effective_nickname();
@@ -1943,9 +2564,7 @@ impl AppState {
             text,
             mid,
         });
-        self.clear_message_input();
-        self.clear_reply();
-        self.leave_typing_mode();
+        true
     }
 
     /// Sending a message ends typing: the message box lets go of the
@@ -1986,6 +2605,15 @@ fn current_time() -> String {
 /// of megabytes, and none of it may happen on the thread that is drawing the
 /// window. This is the whole of the arrangement: no channel, no polling -
 /// the answer arrives as a closure that already has the state in its hands.
+/// Runs `then` on the app state, from a timer.
+fn with_state(then: impl FnOnce(&mut AppState)) {
+    // Cloned out before it is borrowed, as in `in_background`.
+    let state = APP.with(|cell| cell.borrow().clone());
+    if let Some(state) = state {
+        then(&mut state.borrow_mut());
+    }
+}
+
 /// The publishing side of the updater, for the machine that makes releases:
 ///
 /// ```text
@@ -2099,9 +2727,9 @@ fn post_update_progress(text: String) {
 /// stops at megabytes.
 fn human_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
-        tr!("{:.1} MB", "{:.1} МБ", "{:.1} МБ", bytes as f64 / (1024.0 * 1024.0))
+        tr!("{:.1} MB", "{:.1} МБ", "{:.1} МБ", "{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else {
-        tr!("{} kB", "{} КБ", "{} КБ", bytes / 1024)
+        tr!("{} kB", "{} КБ", "{} КБ", "{} kB", bytes / 1024)
     }
 }
 
@@ -2258,6 +2886,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     ui.global::<Device>().set_mobile(cfg!(target_os = "android"));
 
     ui.set_nickname(cfg.nickname.clone().into());
+    ui.set_hidden_nick(cfg.hidden_nick.clone().into());
     ui.set_nick_color(u32_to_color(cfg.nick_color));
     ui.set_overlay_opacity(cfg.overlay_opacity);
     ui.set_overlay_bg(u32_to_color(cfg.overlay_bg));
@@ -2295,11 +2924,12 @@ pub fn run() -> Result<(), slint::PlatformError> {
         nickname: ui.get_nickname().to_string(),
         nick_color: color_to_u32(ui.get_nick_color()),
         role: own_role.clone(),
+        hidden_nick: net::sanitize_line(&cfg.hidden_nick, net::MAX_NICKNAME_CHARS),
     };
     // Every launch starts in no group at all: there is no room anybody lands
     // in by default, so until the user creates or joins one the chat is read
     // -only and says so.
-    ui.set_room(tr!("none", "нет", "немає").into());
+    ui.set_room(tr!("none", "нет", "немає", "nema").into());
     ui.set_in_group(false);
 
     // Resolve the identity before the network starts. A first run has no key
@@ -2460,6 +3090,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
         seen_news: cfg.seen_news.clone(),
         #[cfg(target_os = "android")]
         sound_files: Vec::new(),
+        #[cfg(target_os = "android")]
+        photo_files: Vec::new(),
+        hidden_nicks: HashMap::new(),
+        hidden_nick_timer: slint::Timer::default(),
+        group_policies: cfg.group_policies.clone(),
+        viewed: None,
+        link_site: None,
+        countdown: None,
+        countdown_timer: slint::Timer::default(),
+        update_forced: false,
         binds,
         focus,
     }));
@@ -2468,14 +3108,15 @@ pub fn run() -> Result<(), slint::PlatformError> {
     state.borrow().show_news();
     state.borrow_mut().refresh_sounds();
 
-    state.borrow_mut().push_system(tr!("Starting Internet P2P (iroh + relay)...", "Запускаем P2P-сеть (iroh + relay)...", "Запускаємо P2P-мережу (iroh + relay)..."));
+    state.borrow_mut().push_system(tr!("Starting Internet P2P (iroh + relay)...", "Запускаем P2P-сеть (iroh + relay)...", "Запускаємо P2P-мережу (iroh + relay)...", "Pokrećemo P2P mrežu (iroh + relay)..."));
     // Says which of the two builds this is, since the difference is
     // otherwise invisible until a message is right-clicked.
     if admin::is_root() {
         state.borrow_mut().push_system(
             tr!("Root administrator build - right-click a message for the Admin panel.",
                 "Сборка главного администратора. Панель администратора открывается правой кнопкой мыши по сообщению.",
-                "Збірка головного адміністратора. Панель адміністратора відкривається правою кнопкою миші на повідомленні."),
+                "Збірка головного адміністратора. Панель адміністратора відкривається правою кнопкою миші на повідомленні.",
+                "Verzija glavnog administratora. Administratorski panel se otvara desnim klikom na poruku."),
         );
     }
     // Said before anything else can scroll it away: it is the reason the
@@ -2496,7 +3137,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
     if just_updated {
         state
             .borrow_mut()
-            .push_system(tr!("Updated: now running version {}.", "Обновлено: запущена версия {}.", "Оновлено: запущено версію {}.", update::CURRENT_VERSION));
+            .push_system(tr!("Updated: now running version {}.", "Обновлено: запущена версия {}.", "Оновлено: запущено версію {}.", "Ažurirano: pokrenuta je verzija {}.", update::CURRENT_VERSION));
+    }
+
+    // Back to where it was, if it did not choose to leave (see
+    // `AppState::forced_update`).
+    let mut args = std::env::args().skip_while(|arg| arg != update::REJOIN);
+    if let Some(room) = args.nth(1) {
+        state.borrow_mut().join_room(room);
     }
 
     // The check at startup, a few seconds in: the window is up by then and
@@ -2646,13 +3294,29 @@ pub fn run() -> Result<(), slint::PlatformError> {
         ui.on_admin_rename(move |author_id, author| {
             state.borrow_mut().open_admin_dialog(
                 PendingAdmin::Rename { target: author_id.to_string() },
-                tr!("Change {author}'s nickname", "Сменить ник {author}", "Змінити нік {author}"),
+                tr!("Change {author}'s nickname", "Сменить ник {author}", "Змінити нік {author}", "Promena nadimka: {author}"),
                 tr!("The new nickname is applied on their own client and \
                  announced to the group.",
                     "Новый ник применится у самого пользователя, и его увидит вся группа.",
-                    "Новий нік застосується в самого користувача, і його побачить уся група."),
-                tr!("New nickname", "Новый ник", "Новий нік"),
-                tr!("Rename", "Сменить", "Змінити"),
+                    "Новий нік застосується в самого користувача, і його побачить уся група.",
+                    "Novi nadimak se primenjuje kod samog korisnika i vidi ga cela grupa."),
+                tr!("New nickname", "Новый ник", "Новий нік", "Novi nadimak"),
+                tr!("Rename", "Сменить", "Змінити", "Promeni"),
+            );
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_admin_hidden_nick(move |author_id, author| {
+            state.borrow_mut().open_admin_dialog(
+                PendingAdmin::HiddenNick { target: author_id.to_string() },
+                tr!("Change {author}'s hidden nickname", "Сменить скрытый ник {author}", "Змінити прихований нік {author}", "Promena skrivenog nadimka: {author}"),
+                tr!("It is what their nickname turns into while somebody points at it. Leave it empty to remove it.",
+                    "На него меняется обычный ник, когда на него наводят курсор. Оставьте пустым, чтобы убрать.",
+                    "На нього змінюється звичайний нік, коли на нього наводять курсор. Залиште порожнім, щоб прибрати.",
+                    "U njega se pretvara običan nadimak kad se pokazivač nađe na njemu. Ostavite prazno da ga uklonite."),
+                tr!("Hidden nickname", "Скрытый ник", "Прихований нік", "Skriveni nadimak"),
+                tr!("Change", "Сменить", "Змінити", "Promeni"),
             );
         });
     }
@@ -2663,13 +3327,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
             let how_long = admin::duration_label(seconds);
             state.borrow_mut().open_admin_dialog(
                 PendingAdmin::Timeout { target: author_id.to_string(), seconds },
-                tr!("Time {author} out ({how_long})", "Тайм-аут для {author} ({how_long})", "Тайм-аут для {author} ({how_long})"),
+                tr!("Time {author} out ({how_long})", "Тайм-аут для {author} ({how_long})", "Тайм-аут для {author} ({how_long})", "Tajm-aut za {author} ({how_long})"),
                 tr!("A reason is optional. It is shown to everyone in the group, \
                  and to the person timed out.",
                     "Причину указывать необязательно. Её увидят вся группа и сам пользователь.",
-                    "Причину вказувати необов'язково. Її побачать уся група та сам користувач."),
-                tr!("Reason (optional)", "Причина (необязательно)", "Причина (необов'язково)"),
-                tr!("Time out", "Выдать", "Видати"),
+                    "Причину вказувати необов'язково. Її побачать уся група та сам користувач.",
+                    "Razlog nije obavezan. Videće ga cela grupa i sam korisnik."),
+                tr!("Reason (optional)", "Причина (необязательно)", "Причина (необов'язково)", "Razlog (nije obavezan)"),
+                tr!("Time out", "Выдать", "Видати", "Dodeli"),
             );
         });
     }
@@ -2678,12 +3343,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
         ui.on_admin_untimeout(move |author_id, author| {
             state.borrow_mut().open_admin_dialog(
                 PendingAdmin::Untimeout { target: author_id.to_string() },
-                tr!("Remove {author}'s timeout", "Снять тайм-аут с {author}", "Зняти тайм-аут з {author}"),
+                tr!("Remove {author}'s timeout", "Снять тайм-аут с {author}", "Зняти тайм-аут з {author}", "Skidanje tajm-auta: {author}"),
                 tr!("A reason is optional, and is shown to everyone in the group.",
                     "Причину указывать необязательно, её увидит вся группа.",
-                    "Причину вказувати необов'язково, її побачить уся група."),
-                tr!("Reason (optional)", "Причина (необязательно)", "Причина (необов'язково)"),
-                tr!("Remove timeout", "Снять", "Зняти"),
+                    "Причину вказувати необов'язково, її побачить уся група.",
+                    "Razlog nije obavezan, videće ga cela grupa."),
+                tr!("Reason (optional)", "Причина (необязательно)", "Причина (необов'язково)", "Razlog (nije obavezan)"),
+                tr!("Remove timeout", "Снять", "Зняти", "Skini"),
             );
         });
     }
@@ -2704,7 +3370,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
                 state.push_alert(
                     tr!("Only the root administrator can appoint administrators.",
                         "Назначать администраторов может только главный администратор (root).",
-                        "Призначати адміністраторів може лише головний адміністратор (root)."),
+                        "Призначати адміністраторів може лише головний адміністратор (root).",
+                        "Samo glavni administrator (root) može da postavlja administratore."),
                 );
                 return;
             };
@@ -2716,13 +3383,14 @@ pub fn run() -> Result<(), slint::PlatformError> {
         ui.on_admin_revoke(move |author_id, author| {
             state.borrow_mut().open_admin_dialog(
                 PendingAdmin::Unadmin { target: author_id.to_string() },
-                tr!("Remove {author} as administrator", "Снять {author} с должности администратора", "Зняти {author} з посади адміністратора"),
+                tr!("Remove {author} as administrator", "Снять {author} с должности администратора", "Зняти {author} з посади адміністратора", "Razrešenje administratora: {author}"),
                 tr!("Their Admin panel closes at once. A reason is optional, and \
                  is shown to everyone in the group.",
                     "Панель администратора закроется у пользователя сразу. Причину указывать необязательно, её увидит вся группа.",
-                    "Панель адміністратора закриється в користувача одразу. Причину вказувати необов'язково, її побачить уся група."),
-                tr!("Reason (optional)", "Причина (необязательно)", "Причина (необов'язково)"),
-                tr!("Remove", "Снять", "Зняти"),
+                    "Панель адміністратора закриється в користувача одразу. Причину вказувати необов'язково, її побачить уся група.",
+                    "Korisniku se administratorski panel odmah zatvara. Razlog nije obavezan, videće ga cela grupa."),
+                tr!("Reason (optional)", "Причина (необязательно)", "Причина (необов'язково)", "Razlog (nije obavezan)"),
+                tr!("Remove", "Снять", "Зняти", "Razreši"),
             );
         });
     }
@@ -2749,7 +3417,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
             let Some(room) = state.room.clone() else {
                 state.push_alert(tr!("Join a group first - an invite code is a code for one group.",
                     "Сначала войдите в группу: код приглашения ведёт в конкретную группу.",
-                    "Спершу увійдіть до групи: код запрошення веде до конкретної групи."));
+                    "Спершу увійдіть до групи: код запрошення веде до конкретної групи.",
+                    "Prvo uđite u grupu: kod pozivnice vodi u određenu grupu."));
                 return;
             };
             let ticket = net::invite_ticket_for_room(&room);
@@ -2758,7 +3427,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
             state.push_system(tr!(
                 "Invite code for '{room}' copied to clipboard. Send it to a friend.",
                     "Код приглашения в «{room}» скопирован. Отправьте его другу.",
-                    "Код запрошення до «{room}» скопійовано. Надішліть його другові."
+                    "Код запрошення до «{room}» скопійовано. Надішліть його другові.",
+                    "Kod pozivnice za „{room}” je kopiran. Pošaljite ga prijatelju."
             ));
         });
     }
@@ -2781,6 +3451,45 @@ pub fn run() -> Result<(), slint::PlatformError> {
             state.send_announce();
             state.save_config();
         });
+    }
+    {
+        let state = state.clone();
+        ui.on_hidden_nick_edited(move || state.borrow_mut().hidden_nick_edited());
+    }
+    // --- photos ---
+    #[cfg(target_os = "android")]
+    {
+        let state = state.clone();
+        ui.on_photo_file_picked(move |index| state.borrow_mut().attach_listed_photo(index));
+    }
+    {
+        let state = state.clone();
+        ui.on_attach_photo(move || state.borrow_mut().attach_photo());
+    }
+    {
+        let state = state.clone();
+        ui.on_paste_photo(move || state.borrow_mut().paste_photo());
+    }
+    {
+        let state = state.clone();
+        ui.on_photo_clicked(move |line| state.borrow_mut().photo_clicked(&line));
+    }
+    {
+        let state = state.clone();
+        ui.on_viewer_send(move || state.borrow_mut().send_viewed_photo());
+    }
+    {
+        let state = state.clone();
+        ui.on_viewer_save(move || state.borrow_mut().save_viewed_photo());
+    }
+    {
+        let state = state.clone();
+        ui.on_viewer_closed(move || state.borrow_mut().close_viewer());
+    }
+    // --- registering CSAP ---
+    {
+        let state = state.clone();
+        ui.on_link_answered(move |yes| state.borrow_mut().answer_link(yes));
     }
     {
         let state = state.clone();
@@ -2840,11 +3549,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
             state.push_system(if v {
                 tr!("X11 overlay mode will be used after a restart.",
                     "Режим оверлея X11 включится после перезапуска.",
-                    "Режим оверлея X11 увімкнеться після перезапуску.")
+                    "Режим оверлея X11 увімкнеться після перезапуску.",
+                    "X11 režim preklapanja uključiće se posle ponovnog pokretanja.")
             } else {
                 tr!("Native Wayland mode will be used after a restart.",
                     "Обычный режим Wayland включится после перезапуска.",
-                    "Звичайний режим Wayland увімкнеться після перезапуску.")
+                    "Звичайний режим Wayland увімкнеться після перезапуску.",
+                    "Običan Wayland režim uključiće se posle ponovnog pokretanja.")
             });
         });
     }
@@ -2868,7 +3579,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
             let mut state = state.borrow_mut();
             let id = state.ui.get_peer_id().to_string();
             color::copy_to_clipboard(&id);
-            state.push_system(tr!("Peer ID copied to clipboard.", "Peer ID скопирован.", "Peer ID скопійовано."));
+            state.push_system(tr!("Peer ID copied to clipboard.", "Peer ID скопирован.", "Peer ID скопійовано.", "Peer ID je kopiran."));
         });
     }
     {
@@ -3038,15 +3749,17 @@ pub fn run() -> Result<(), slint::PlatformError> {
             cell.borrow().as_ref().and_then(|state| {
                 let state = state.borrow();
                 match (state.restart_requested, &state.installed_update) {
-                    (true, Some(update::Installed::InPlace(path))) => Some(path.clone()),
+                    (true, Some(update::Installed::InPlace(path))) => {
+                        Some((path.clone(), state.room.clone().filter(|_| state.update_forced)))
+                    }
                     _ => None,
                 }
             })
         });
-        if let Some(path) = relaunch {
+        if let Some((path, room)) = relaunch {
             // Nothing is left to say it to: the window has gone, so the one
             // place a failure here can be reported is the terminal.
-            if let Err(err) = update::relaunch(&path) {
+            if let Err(err) = update::relaunch(&path, room) {
                 eprintln!("{err:#}");
             }
         }

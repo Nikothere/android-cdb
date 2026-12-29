@@ -1,6 +1,6 @@
 [package]
 name = "p2p-chat"
-version = "1.8.0"
+version = "2.0.0"
 edition = "2024"
 build = "build.rs"
 
@@ -78,6 +78,10 @@ symphonia = { version = "0.5.5", default-features = false, features = [
     "vorbis",
     "wav",
 ] }
+
+# Photos: shrinking one before it is sent, and reading one that arrived (see
+# src/picture.rs).
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The Android backend (NativeActivity + Skia). Slint leaves winit and femtovg
@@ -189,11 +193,20 @@ name = "android.permission.ACCESS_NETWORK_STATE"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.REQUEST_INSTALL_PACKAGES"
 
+# Lets an update the root ordered go in without the system's question, which
+# Android 12 and later allow an app that is updating itself.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION"
+
 # Choosing a ping sound among the audio files on the phone. Asked for only
 # when the user presses "Add a sound"; everything else works without it.
 # Android 13 split the storage permission by kind of file, hence two.
 [[package.metadata.android.uses_permission]]
 name = "android.permission.READ_MEDIA_AUDIO"
+
+# Choosing a photo to send, asked for the same way.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.READ_MEDIA_IMAGES"
 
 [[package.metadata.android.uses_permission]]
 name = "android.permission.READ_EXTERNAL_STORAGE"

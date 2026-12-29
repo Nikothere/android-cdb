@@ -1,6 +1,11 @@
 //! Conversions between the packed `0xRRGGBB` colors used on the wire
 //! (`net::Profile`/`net::PeerVisual`) and `slint::Color`.
 
+#[cfg(not(target_os = "android"))]
+use std::cell::RefCell;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
+
 pub fn u32_to_color(v: u32) -> slint::Color {
     slint::Color::from(slint::RgbaColor::<u8> {
         alpha: 255,
@@ -18,9 +23,7 @@ pub fn color_to_u32(c: slint::Color) -> u32 {
 /// clipboard available (e.g. a headless Wayland session).
 #[cfg(not(target_os = "android"))]
 pub fn copy_to_clipboard(text: &str) {
-    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-        let _ = clipboard.set_text(text);
-    }
+    with_clipboard(|clipboard| clipboard.set_text(text));
 }
 
 /// The same, through `ClipboardManager`: Android has no window-system
@@ -28,6 +31,51 @@ pub fn copy_to_clipboard(text: &str) {
 #[cfg(target_os = "android")]
 pub fn copy_to_clipboard(text: &str) {
     crate::android::copy_to_clipboard(text);
+}
+
+#[cfg(not(target_os = "android"))]
+fn with_clipboard<T>(work: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Option<T> {
+    thread_local! {
+        static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+    }
+    CLIPBOARD.with_borrow_mut(|clipboard| {
+        if clipboard.is_none() {
+            *clipboard = arboard::Clipboard::new().ok();
+        }
+        match work(clipboard.as_mut()?) {
+            Ok(done) => Some(done),
+            // Simply not there; the connection is fine.
+            Err(arboard::Error::ContentNotAvailable) => None,
+            Err(_) => {
+                // Opened afresh the next time.
+                *clipboard = None;
+                None
+            }
+        }
+    })
+}
+
+/// A picture on the clipboard: a file copied in a file manager, or pixels.
+#[cfg(not(target_os = "android"))]
+pub enum Picture {
+    File(PathBuf),
+    Pixels { width: usize, height: usize, rgba: Vec<u8> },
+}
+
+/// The picture on the clipboard, if that is what is on it. Programs that copy
+/// text often put a picture of it there as well, and then the text is meant.
+#[cfg(not(target_os = "android"))]
+pub fn clipboard_picture() -> Option<Picture> {
+    let files = with_clipboard(|clipboard| clipboard.get().file_list()).unwrap_or_default();
+    if let [file] = files.as_slice() {
+        let extension = file.extension()?.to_str()?.to_lowercase();
+        return crate::picture::EXTENSIONS.contains(&extension.as_str()).then(|| Picture::File(file.clone()));
+    }
+    if with_clipboard(|clipboard| clipboard.get_text()).is_some_and(|text| !text.trim().is_empty()) {
+        return None;
+    }
+    let image = with_clipboard(|clipboard| clipboard.get_image())?;
+    Some(Picture::Pixels { width: image.width, height: image.height, rgba: image.bytes.into_owned() })
 }
 
 pub fn hex(v: u32) -> String {

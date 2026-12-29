@@ -88,6 +88,20 @@ Two things worth knowing beyond the table:
   `windowSoftInputMode`, which the packaging tool cannot set - see the note
   in `Cargo.toml`.
 
+## Photos, hidden nickname and forced updates
+
+As on the desktop (see `../cdb/README.md`), with these differences:
+
+- **Choosing a photo.** The app lists the newest photos itself, for the same
+  reason it lists sounds (below). **From the clipboard** is a button there. Saving
+  one from the chat puts it in the gallery.
+- **Hidden nickname.** A finger does not hover, so a tap on the nickname turns it
+  over.
+- **Forced update.** Android 12 and later let an app update itself without the
+  system's question, which is what the app asks for then. Where Android asks
+  anyway, somebody has to agree. Either way the app is closed by the update and has
+  to be opened again.
+
 ## Ping sounds and language
 
 Both work as on the desktop (see `../cdb/README.md`) and are set in Settings.
