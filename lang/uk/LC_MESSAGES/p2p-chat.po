@@ -425,3 +425,9 @@ msgstr "Так, це мій"
 
 msgid "From the clipboard"
 msgstr "З буфера обміну"
+
+msgid "Custom colour..."
+msgstr "Свій колір..."
+
+msgid "Choose"
+msgstr "Вибрати"

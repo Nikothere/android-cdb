@@ -425,3 +425,9 @@ msgstr "Da, moj je"
 
 msgid "From the clipboard"
 msgstr "Iz ostave"
+
+msgid "Custom colour..."
+msgstr "Druga boja..."
+
+msgid "Choose"
+msgstr "Izaberi"
