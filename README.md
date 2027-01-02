@@ -102,6 +102,15 @@ As on the desktop (see `../cdb/README.md`), with these differences:
   anyway, somebody has to agree. Either way the app is closed by the update and has
   to be opened again.
 
+## Threads and wallpaper
+
+As on the desktop (see `../cdb/README.md`), with these differences:
+
+- **Creating a thread.** In the menu a finger held on a message brings up. The
+  keyboard comes up by itself only in a thread with nothing in it yet.
+- **Choosing a wallpaper.** From the same list of the phone's photos a photo to
+  send is chosen from, or from the clipboard.
+
 ## Ping sounds and language
 
 Both work as on the desktop (see `../cdb/README.md`) and are set in Settings.
