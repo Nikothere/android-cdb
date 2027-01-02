@@ -458,3 +458,6 @@ msgstr "Прибрати"
 
 msgid "Wallpaper brightness:"
 msgstr "Яскравість шпалер:"
+
+msgid "Animate the wallpaper:"
+msgstr "Анімувати шпалери:"

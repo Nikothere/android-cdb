@@ -7,11 +7,46 @@
 
 /// The release the list below is about. The config keeps the last one whose
 /// window was closed (`Config::seen_news`).
-pub const VERSION: &str = "2.2";
+pub const VERSION: &str = "2.3";
 
 /// Each entry: what it is, then a sentence or two about it.
 pub fn entries() -> Vec<(String, String)> {
     vec![
+        (
+            tr!("A wallpaper that moves", "Анимированные обои", "Анімовані шпалери", "Pokretna pozadina"),
+            tr!(
+                "Choose a GIF as the wallpaper and it plays. The switch for it is next to the picture in Settings, \
+                 Appearance. On a phone it starts switched off, to save the battery.",
+                "Выберите обоями гифку, и она будет двигаться. Выключатель - рядом с выбором картинки, в настройках, \
+                 «Внешний вид». На телефоне он сначала выключен, чтобы беречь батарею.",
+                "Виберіть шпалерами гіфку, і вона рухатиметься. Вимикач - поруч із вибором картинки, у налаштуваннях, \
+                 «Вигляд». На телефоні він спершу вимкнений, щоб берегти батарею.",
+                "Izaberite GIF za pozadinu i on će se pokretati. Prekidač je pored izbora slike, u podešavanjima, \
+                 „Izgled”. Na telefonu je na početku isključen, da se čuva baterija."
+            ),
+        ),
+        (
+            tr!("Whispers", "Шёпот", "Шепіт", "Šapat"),
+            tr!(
+                "\"!/whisper @nickname text\" is seen only by whoever you name, and you can name several. It goes straight \
+                 to them and never into the group. They need 2.3 as well.",
+                "«!/whisper @ник текст» увидит только тот, кого вы назвали; можно назвать нескольких. Текст идёт прямо \
+                 к ним, в группу он не попадает. У них тоже должна быть версия 2.3.",
+                "«!/whisper @нік текст» побачить лише той, кого ви назвали; можна назвати кількох. Текст іде просто до \
+                 них, у групу він не потрапляє. У них теж має бути версія 2.3.",
+                "„!/whisper @nadimak tekst” vidi samo onaj koga navedete, a možete da navedete i više njih. Tekst ide \
+                 pravo njima i ne prolazi kroz grupu. I oni moraju da imaju verziju 2.3."
+            ),
+        ),
+        (
+            tr!("@everyone", "@everyone", "@everyone", "@everyone"),
+            tr!(
+                "An administrator can ping the whole group at once.",
+                "Администратор может упомянуть сразу всю группу.",
+                "Адміністратор може згадати одразу всю групу.",
+                "Administrator može da pomene celu grupu odjednom."
+            ),
+        ),
         (
             tr!("Threads", "Ветки", "Гілки", "Niti"),
             tr!(

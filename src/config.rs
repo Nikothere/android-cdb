@@ -31,6 +31,9 @@ pub struct Config {
     /// to 1. The picture itself is a file beside this one (see
     /// `src/wallpaper.rs`).
     pub wallpaper_visibility: f32,
+    /// Whether a GIF moves. It costs a phone its battery, so there it has to
+    /// be asked for.
+    pub wallpaper_animated: bool,
     pub message_text_size: f32,
     pub hide_timestamps: bool,
     pub always_on_top: bool,
@@ -142,6 +145,7 @@ impl Default for Config {
             overlay_opacity: 0.88,
             overlay_bg: 0x000000,
             wallpaper_visibility: 0.3,
+            wallpaper_animated: cfg!(not(target_os = "android")),
             message_text_size: 15.0,
             hide_timestamps: false,
             always_on_top: true,

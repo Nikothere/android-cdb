@@ -104,6 +104,8 @@ export component AppWindow inherits Window {
     in-out property <int> chat-missed: 0;
     callback open-thread(root: string);
     callback close-thread();
+    // Answer a whisper (see src/whisper.rs).
+    callback whisper-back(readers: string);
 
     // --- the picture behind the window (see src/wallpaper.rs) ---
     in-out property <bool> has-wallpaper: false;
@@ -117,6 +119,10 @@ export component AppWindow inherits Window {
     in-out property <bool> picking-wallpaper: false;
     callback wallpaper-paste();
     callback wallpaper-visibility-changed(v: float);
+    // It is a GIF with more than one frame, and whether it is to be played.
+    in-out property <bool> wallpaper-moves: false;
+    in-out property <bool> wallpaper-animated: true;
+    callback wallpaper-animated-toggled(v: bool);
 
     // --- photos (see src/photos.rs) ---
     in-out property <bool> photos-allowed: false;
@@ -337,6 +343,10 @@ export component AppWindow inherits Window {
     }
     public function chat-pin-bottom() {
         chat-tab.pin-bottom();
+    }
+
+    public function chat-note-ping() {
+        chat-tab.note-ping();
     }
 
     // Around a thread being shown in place of the chat.
@@ -616,6 +626,7 @@ export component AppWindow inherits Window {
                 chat-missed <=> root.chat-missed;
                 open-thread(id) => { root.open-thread(id); }
                 close-thread => { root.close-thread(); }
+                whisper-back(readers) => { root.whisper-back(readers); }
                 role-choices: root.role-choices;
                 admin-set-role(id, a, r) => { root.admin-set-role(id, a, r); }
                 admin-recolor(id, a, c) => { root.admin-recolor(id, a, c); }
@@ -675,6 +686,9 @@ export component AppWindow inherits Window {
                 nick-color-custom => { root.choose-color("nick", root.nick-color, "", ""); }
                 has-wallpaper: root.has-wallpaper;
                 wallpaper-visibility: root.wallpaper-visibility;
+                wallpaper-moves: root.wallpaper-moves;
+                wallpaper-animated: root.wallpaper-animated;
+                wallpaper-animated-toggled(v) => { root.wallpaper-animated-toggled(v); }
                 wallpaper-busy: root.wallpaper-busy;
                 wallpaper-status: root.wallpaper-status;
                 wallpaper-choose => { root.wallpaper-choose(); }

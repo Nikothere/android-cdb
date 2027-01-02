@@ -110,6 +110,13 @@ As on the desktop (see `../cdb/README.md`), with these differences:
   keyboard comes up by itself only in a thread with nothing in it yet.
 - **Choosing a wallpaper.** From the same list of the phone's photos a photo to
   send is chosen from, or from the clipboard.
+- **A wallpaper that moves.** Switched off until **Animate the wallpaper** is
+  switched on, and it stands still while the app is in the background.
+
+## Whispers and @everyone
+
+Just as on the desktop (see `../cdb/README.md`): `!/whisper @Nickname text`, and an
+administrator's `@everyone`.
 
 ## Ping sounds and language
 

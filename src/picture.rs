@@ -2,10 +2,12 @@
 //! arrived. How it travels in between is `src/photos.rs`.
 
 use std::io::Cursor;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, RgbImage, RgbaImage, imageops};
+use image::codecs::gif::GifDecoder;
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, Limits, RgbImage, RgbaImage, imageops};
 
 use crate::photos::MAX_PHOTO_SIDE;
 
@@ -19,6 +21,10 @@ const SEND_SIDE: u32 = 1600;
 const SEND_BYTES: usize = 900 * 1024;
 /// Longest side of the wallpaper as it is kept.
 const WALLPAPER_SIDE: u32 = 1920;
+/// The same for one that moves, as it is shown.
+const MOVING_SIDE: u32 = 1280;
+/// The largest GIF that is played at all.
+const MAX_GIF_SIDE: u32 = 4096;
 /// Largest file read from disk or the clipboard.
 const MAX_FILE_BYTES: u64 = 60 * 1024 * 1024;
 
@@ -149,8 +155,44 @@ pub fn prepare_wallpaper(bytes: &[u8]) -> Result<(Vec<u8>, Pixels)> {
     Ok((kept.into_inner(), pixels(image)))
 }
 
+/// One that was kept, or a GIF's first frame.
 pub fn decode_wallpaper(bytes: &[u8]) -> Option<Pixels> {
     Some(pixels(read(bytes, WALLPAPER_SIDE).ok()?))
+}
+
+/// One frame of a GIF, not yet turned into pixels: some are never shown.
+pub struct Frame(image::Frame);
+
+impl Frame {
+    /// How long it stays. Ten milliseconds or less is read as "unset", which is
+    /// what every browser does with it.
+    pub fn lasts(&self) -> Duration {
+        let delay = Duration::from(self.0.delay());
+        if delay <= Duration::from_millis(10) { Duration::from_millis(100) } else { delay }
+    }
+
+    pub fn pixels(self) -> Pixels {
+        let image = self.0.into_buffer();
+        let side = image.width().max(image.height());
+        if side <= MOVING_SIDE {
+            return pixels(DynamicImage::ImageRgba8(image));
+        }
+        pixels(DynamicImage::ImageRgba8(image).resize(MOVING_SIDE, MOVING_SIDE, imageops::FilterType::Triangle))
+    }
+}
+
+/// The frames of a GIF, read one by one as they are asked for, up to the first
+/// that cannot be. `None` for anything else.
+pub fn frames(bytes: &[u8]) -> Option<impl Iterator<Item = Frame> + '_> {
+    if image::guess_format(bytes).ok()? != image::ImageFormat::Gif {
+        return None;
+    }
+    let mut decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_GIF_SIDE);
+    limits.max_image_height = Some(MAX_GIF_SIDE);
+    decoder.set_limits(limits).ok()?;
+    Some(decoder.into_frames().map_while(|frame| frame.ok().map(Frame)))
 }
 
 fn pixels(image: DynamicImage) -> Pixels {
@@ -159,8 +201,38 @@ fn pixels(image: DynamicImage) -> Pixels {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A GIF whose frames differ in colour, each staying as long as it says, in
+    /// milliseconds.
+    pub fn gif(width: u32, height: u32, delays: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+        for (index, delay) in delays.iter().enumerate() {
+            let colour = image::Rgba([(index % 8) as u8 * 30 + 20, 90, 160, 255]);
+            let frame = image::Frame::from_parts(
+                RgbaImage::from_pixel(width, height, colour),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(*delay, 1),
+            );
+            encoder.encode_frame(frame).expect("a frame");
+        }
+        drop(encoder);
+        out
+    }
+
+    #[test]
+    fn a_gif_is_read_frame_by_frame_and_kept_to_size() {
+        let file = gif(1600, 400, &[50, 0, 250]);
+        let read: Vec<_> = frames(&file).expect("a GIF").map(|frame| (frame.lasts().as_millis(), frame.pixels())).collect();
+        assert_eq!(read.iter().map(|(ms, _)| *ms).collect::<Vec<_>>(), [50, 100, 250]);
+        assert!(read.iter().all(|(_, pixels)| (pixels.width(), pixels.height()) == (1280, 320)));
+        assert!(frames(&png(RgbaImage::new(4, 4))).is_none());
+        // Cut short, it ends where it can no longer be read.
+        assert!(frames(&file[..file.len() / 2]).expect("still a GIF").count() < 3);
+    }
 
     fn png(image: RgbaImage) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());

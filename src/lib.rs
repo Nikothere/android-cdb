@@ -30,6 +30,7 @@ mod sound;
 mod threads;
 mod update;
 mod wallpaper;
+mod whisper;
 #[cfg(test)]
 mod netcheck;
 mod winfocus;
@@ -235,6 +236,9 @@ struct AppState {
     chat_draft: String,
     /// Runs while there are threads (see `tick_threads`).
     thread_timer: slint::Timer,
+    /// The wallpaper, where it is one that can move, and the one that is moving.
+    moving_wallpaper: Option<Arc<Vec<u8>>>,
+    playing_wallpaper: Option<wallpaper::Playing>,
     peers_model: Rc<VecModel<PeerRow>>,
     groups_model: Rc<VecModel<GroupRow>>,
     /// The starred subset of `groups_model`, which is what the chat-tab strip
@@ -258,6 +262,12 @@ struct AppState {
     /// Nicknames of everyone else in the room: what `@` offers to complete,
     /// and what tells a mention in a message from an ordinary word.
     peer_nicks: Vec<String>,
+    /// The same people by nickname and node id, those who share a nickname
+    /// included.
+    peers: Vec<(String, String)>,
+    /// Messages an administrator has had ping everybody, by id. The order may
+    /// come before the message does.
+    everyone: Vec<String>,
     /// The names currently offered under the message box.
     mentions_model: Rc<VecModel<slint::SharedString>>,
 
@@ -403,6 +413,7 @@ impl AppState {
             overlay_opacity: self.ui.get_overlay_opacity(),
             overlay_bg: color_to_u32(self.ui.get_overlay_bg()),
             wallpaper_visibility: self.ui.get_wallpaper_visibility(),
+            wallpaper_animated: self.ui.get_wallpaper_animated(),
             message_text_size: self.ui.get_message_text_size(),
             hide_timestamps: self.ui.get_hide_timestamps(),
             always_on_top: self.ui.get_always_on_top_setting(),
@@ -628,6 +639,7 @@ impl AppState {
             !mentions::same_nick(nick, author) && quote.is_some_and(|quote| mentions::answers(quote, nick))
         };
         line.mentions_me |= !is_system && answers(&me);
+        line.mentions_me |= !is_system && self.everyone.iter().any(|called| called == mid);
         // Only names that are really in the room count: `@everyone` or an
         // e-mail address pings nobody.
         let ping = if line.mentions_me {
@@ -680,6 +692,7 @@ impl AppState {
             role_color: u32_to_color(role.map(|role| role.color).unwrap_or_default()),
             room: self.room.clone().unwrap_or_default().into(),
             can_thread: !is_system && threads::is_root(mid),
+            whisper: "".into(),
             thread: "".into(),
             thread_label: "".into(),
             thread_unread: false,
@@ -1442,17 +1455,21 @@ impl AppState {
     /// being typed, if there is one. Only other people are offered: there is
     /// no point in pinging yourself.
     fn update_mention_suggestions(&mut self, text: &str) {
-        let suggestions = match mentions::trailing_mention(text) {
-            Some((_, query)) => mentions::candidates(
-                &self.peer_nicks,
-                query,
-                mentions::MAX_SUGGESTIONS,
-            )
-            .into_iter()
-            .map(slint::SharedString::from)
-            .collect(),
-            None => Vec::new(),
+        let is_whisper = whisper::command(text).is_some();
+        let typed = if is_whisper {
+            whisper::trailing(text, &self.peer_nicks)
+        } else {
+            mentions::trailing_mention(text)
         };
+        let mut suggestions: Vec<slint::SharedString> = Vec::new();
+        if let Some((_, query)) = typed {
+            let nicks = mentions::candidates(&self.peer_nicks, query, mentions::MAX_SUGGESTIONS);
+            suggestions.extend(nicks.into_iter().map(slint::SharedString::from));
+            // Only for those it works for.
+            if !is_whisper && self.is_admin() && mentions::starts_with_ci(mentions::EVERYONE, query).is_some() {
+                suggestions.push(mentions::EVERYONE.into());
+            }
+        }
         self.ui.set_mention_index(0);
         self.mentions_model.set_vec(suggestions);
     }
@@ -1462,7 +1479,11 @@ impl AppState {
     fn apply_mention(&mut self, index: i32) {
         let Ok(index) = usize::try_from(index) else { return };
         let Some(nick) = self.mentions_model.row_data(index) else { return };
-        let completed = mentions::complete(&self.ui.get_message_input().to_string(), &nick);
+        let typed = self.ui.get_message_input().to_string();
+        let completed = match whisper::trailing(&typed, &self.peer_nicks) {
+            Some((at, _)) => format!("{}@{nick} ", &typed[..at]),
+            None => mentions::complete(&typed, &nick),
+        };
         // A byte offset, which is what Slint's selection offsets are, and
         // the end of the text, which is where the completion leaves off.
         let cursor = completed.len() as i32;
@@ -1485,6 +1506,11 @@ impl AppState {
         // Kept apart from the labels below, which carry the Peer ID too: a
         // mention is written with the nickname alone.
         self.peer_nicks.clear();
+        self.peers = peers
+            .iter()
+            .filter_map(|peer| Some((peer.nickname.as_deref()?.trim().to_string(), peer.node_id.clone())))
+            .filter(|(nick, _)| !nick.is_empty())
+            .collect();
         for nick in peers.iter().filter_map(|peer| peer.nickname.as_deref()) {
             let nick = nick.trim();
             // Two people under the same name are one name to mention.
@@ -1616,6 +1642,18 @@ impl AppState {
                         ),
                     };
                     self.sound_ping(ping);
+                }
+                NetEvent::Whispered { author, author_id, others, text, visual } => {
+                    self.whisper_heard(&author, &author_id, others, &text, visual);
+                }
+                NetEvent::WhisperMissed { nicknames } => {
+                    let who = nicknames.join(", ");
+                    self.push_alert(tr!(
+                        "The whisper did not reach {who}: they have gone, or their version is older than 2.3.",
+                        "Шёпот не дошёл до {who}: пользователь вышел или у него версия ниже 2.3.",
+                        "Шепіт не дійшов до {who}: користувач вийшов або має версію, нижчу за 2.3.",
+                        "Šapat nije stigao do {who}: korisnik je izašao ili ima verziju stariju od 2.3."
+                    ));
                 }
                 NetEvent::RoomSwitched { room, invite_ticket } => {
                     self.ui.set_invite_ticket(invite_ticket.into());
@@ -1828,6 +1866,7 @@ impl AppState {
                         "Administrator je obrisao poruku."));
                 }
             }
+            AdminAction::PingEveryone { mid } => self.everyone_called(mid),
             AdminAction::SetNickname { nickname, .. } => {
                 if targets_me {
                     // Applied at the source: the name goes out on the next
@@ -2466,6 +2505,173 @@ impl AppState {
     }
 
     // ---------------------------------------------------------------
+    // Whispers and @everyone
+    // ---------------------------------------------------------------
+
+    /// What follows `!/whisper`: whom it is for, and the text. Says whether it
+    /// went out.
+    fn send_whisper(&mut self, rest: &str) -> bool {
+        let (readers, text) = match whisper::parse(rest, &self.peer_nicks) {
+            Ok((readers, text)) => (readers.into_iter().map(String::from).collect::<Vec<_>>(), text),
+            Err(whisper::Trouble::NoReader) => {
+                self.push_alert(tr!(
+                    "Nobody here goes by that nickname. Write it like this: !/whisper @nickname text",
+                    "Такого ника в группе нет. Пишите так: !/whisper @ник текст",
+                    "Такого ніка в групі немає. Пишіть так: !/whisper @нік текст",
+                    "U grupi nema tog nadimka. Pišite ovako: !/whisper @nadimak tekst"
+                ));
+                return false;
+            }
+            Err(whisper::Trouble::NoText) => {
+                self.push_alert(tr!(
+                    "There is no text in the whisper. Write it like this: !/whisper @nickname text",
+                    "В шёпоте нет текста. Пишите так: !/whisper @ник текст",
+                    "У шепоті немає тексту. Пишіть так: !/whisper @нік текст",
+                    "Šapat nema tekst. Pišite ovako: !/whisper @nadimak tekst"
+                ));
+                return false;
+            }
+        };
+        let mut to = Vec::new();
+        for nick in &readers {
+            let mut same = self.peers.iter().filter(|(known, _)| mentions::same_nick(known, nick));
+            let found = same.next().cloned();
+            // A whisper must not go to somebody who has only taken the name.
+            if same.next().is_some() {
+                self.push_alert(tr!(
+                    "More than one person here is called {nick}, so the whisper was not sent.",
+                    "Ник {nick} здесь не у одного человека, поэтому шёпот не отправлен.",
+                    "Нік {nick} тут не в однієї людини, тому шепіт не надіслано.",
+                    "Nadimak {nick} ovde nema samo jedna osoba, pa šapat nije poslat."
+                ));
+                return false;
+            }
+            to.extend(found.map(|(nick, id)| (id, nick)));
+        }
+        if to.len() > whisper::MAX_READERS {
+            self.push_alert(tr!("A whisper can go to {} people at most.",
+                "Шептать можно не больше чем {} людям сразу.",
+                "Шепотіти можна не більш ніж {} людям одразу.",
+                "Šapat može da ide najviše za {} ljudi.", whisper::MAX_READERS));
+            return false;
+        }
+        if to.is_empty() || !self.register_send_and_check_rate_limit() {
+            return false;
+        }
+        let text = if self.ui.get_ooc() { format!("(( {text} ))") } else { text.to_string() };
+        // Small, unless it says itself how large it is.
+        let text = if markdown::is_scaled(&text) { text } else { format!("-# {text}") };
+        let text = net::sanitize_line(&text, net::MAX_TEXT_CHARS);
+
+        let names = readers.join(", ");
+        let about = tr!("whisper to {names}", "шёпотом для {names}", "пошепки для {names}", "šapatom za: {names}");
+        let author = self.effective_nickname();
+        let color = color_to_u32(self.ui.get_nick_color());
+        let (role, id) = (self.own_role.clone(), self.ui.get_peer_id().to_string());
+        let back = whisper::readers(readers.iter().map(String::as_str));
+        self.ui.invoke_chat_pin_bottom();
+        self.push_whisper(&author, color, &role, &id, &text, &about, &back, false);
+        let _ = self.cmd_tx.send(NetCommand::Whisper { profile: self.profile(), to, text });
+        true
+    }
+
+    fn whisper_heard(&mut self, author: &str, author_id: &str, others: Vec<String>, text: &str, visual: net::PeerVisual) {
+        let about = if others.is_empty() {
+            tr!("whispers to you", "шепчет вам", "шепоче вам", "šapuće vam")
+        } else {
+            let others = others.join(", ");
+            tr!("whispers to you and {others}", "шепчет вам и ещё: {others}", "шепоче вам і ще: {others}", "šapuće vama i još: {others}")
+        };
+        // By the nickname they are known under here, which is the one an answer
+        // is looked up by.
+        let name = self.peers.iter().find(|(_, id)| id == author_id).map_or(author, |(nick, _)| nick).to_string();
+        let me = self.effective_nickname();
+        let back = whisper::readers(
+            std::iter::once(name.as_str()).chain(others.iter().map(String::as_str).filter(|nick| !mentions::same_nick(nick, &me))),
+        );
+        self.push_whisper(author, visual.nick_color, &visual.role, author_id, text, &about, &back, true);
+        self.sound_ping(Ping::Me);
+    }
+
+    /// A whisper's line: in the group's chat, and in the open thread if there
+    /// is one, since it belongs to neither. `back` is whom an answer goes to.
+    fn push_whisper(
+        &mut self,
+        author: &str,
+        color: u32,
+        role: &str,
+        author_id: &str,
+        text: &str,
+        about: &str,
+        back: &str,
+        to_me: bool,
+    ) {
+        let Some((row, _)) = self.make_row(author, color, role, text, false, author_id, "") else { return };
+        let row = MessageRow {
+            quote: about.into(),
+            whisper: back.into(),
+            mentions_me: to_me,
+            ..row
+        };
+        if let Some(at) = self.open_thread_index() {
+            self.add_row(Some(at), row.clone());
+        }
+        self.add_row(None, row);
+    }
+
+    /// "Reply" on a whisper: a whisper back, never a line in the group quoting
+    /// it.
+    fn whisper_back(&mut self, readers: &str) {
+        let line = whisper::prefill(readers);
+        self.clear_reply();
+        self.close_mention_suggestions();
+        self.set_input_length(&line);
+        let cursor = line.len() as i32;
+        self.ui.invoke_set_chat_input(line.into(), cursor);
+    }
+
+    /// An administrator has had a message ping everybody. Nothing more to do
+    /// where the message is still to come (see `make_row`).
+    fn everyone_called(&mut self, mid: String) {
+        let is_it = |rows: &VecModel<MessageRow>| rows.iter().position(|row| row.mid == mid);
+        let in_chat = is_it(&self.messages).map(|index| (None, index));
+        let found = in_chat.or_else(|| {
+            self.threads.iter().enumerate().find_map(|(at, thread)| Some((Some(at), is_it(&thread.rows)?)))
+        });
+        let Some((place, index)) = found else {
+            self.everyone.push(mid);
+            // An order whose message never comes is not worth keeping for long.
+            if self.everyone.len() > 64 {
+                self.everyone.remove(0);
+            }
+            return;
+        };
+        let rows = place.map_or(self.messages.clone(), |at| self.threads[at].rows.clone());
+        let Some(mut row) = rows.row_data(index) else { return };
+        if row.author_id == self.ui.get_peer_id() || row.mentions_me {
+            return;
+        }
+        row.mentions_me = true;
+        let author = row.author.to_string();
+        rows.set_row_data(index, row);
+        if place == self.open_thread_index() {
+            self.ui.invoke_chat_note_ping();
+        } else if let Some(at) = place {
+            let title = self.threads[at].title.clone();
+            self.threads[at].unread = true;
+            self.threads[at].pinged = true;
+            self.point_at_thread(at, true, tr!("{author} mentioned you in the thread \"{title}\"",
+                "{author} упоминает вас в ветке «{title}»",
+                "{author} згадує вас у гілці «{title}»",
+                "{author} vas pominje u niti „{title}”"));
+            self.show_thread_state(at);
+        } else {
+            self.ui.set_chat_missed(2);
+        }
+        self.sound_ping(Ping::Me);
+    }
+
+    // ---------------------------------------------------------------
     // Threads (see src/threads.rs)
     // ---------------------------------------------------------------
 
@@ -2799,7 +3005,7 @@ impl AppState {
 
     /// Shows the picture `work` comes back with, off the UI thread. `None` is a
     /// dialog closed without choosing.
-    fn set_wallpaper(&mut self, work: impl FnOnce() -> Option<anyhow::Result<picture::Pixels>> + Send + 'static) {
+    fn set_wallpaper(&mut self, work: impl FnOnce() -> Option<anyhow::Result<wallpaper::Wallpaper>> + Send + 'static) {
         self.ui.set_wallpaper_busy(true);
         self.ui.set_wallpaper_status("".into());
         in_background(
@@ -2808,7 +3014,7 @@ impl AppState {
                 state.ui.set_wallpaper_busy(false);
                 match chosen {
                     None => {}
-                    Some(Ok(pixels)) => state.show_wallpaper(Some(pixels)),
+                    Some(Ok(chosen)) => state.show_wallpaper(Some(chosen)),
                     Some(Err(err)) => state.ui.set_wallpaper_status(tr!("Could not set the wallpaper: {err:#}",
                         "Не удалось поставить обои: {err:#}",
                         "Не вдалося встановити шпалери: {err:#}",
@@ -2829,9 +3035,38 @@ impl AppState {
         }
     }
 
-    fn show_wallpaper(&self, pixels: Option<picture::Pixels>) {
-        self.ui.set_has_wallpaper(pixels.is_some());
-        self.ui.set_wallpaper(pixels.map(slint::Image::from_rgba8).unwrap_or_default());
+    fn show_wallpaper(&mut self, chosen: Option<wallpaper::Wallpaper>) {
+        self.ui.set_has_wallpaper(chosen.is_some());
+        let (still, moving) = chosen.map(|chosen| (chosen.still, chosen.moving)).unzip();
+        self.ui.set_wallpaper(still.map(slint::Image::from_rgba8).unwrap_or_default());
+        self.moving_wallpaper = moving.flatten();
+        self.ui.set_wallpaper_moves(self.moving_wallpaper.is_some());
+        self.play_wallpaper();
+    }
+
+    /// Sets the wallpaper going, or leaves it on the frame it is on.
+    fn play_wallpaper(&mut self) {
+        self.playing_wallpaper = None;
+        let Some(file) = self.moving_wallpaper.clone().filter(|_| self.ui.get_wallpaper_animated()) else { return };
+        self.playing_wallpaper = Some(wallpaper::play(file, |pixels, unwanted| {
+            // Waits for the window to take the frame, so they cannot pile up
+            // behind one that is busy.
+            let (tx, rx) = mpsc::channel();
+            slint::invoke_from_event_loop(move || {
+                with_state(|state| {
+                    if unwanted.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let seen = window_is_seen(&state.ui);
+                    if seen {
+                        state.ui.set_wallpaper(slint::Image::from_rgba8(pixels));
+                    }
+                    let _ = tx.send(seen);
+                });
+            })
+            .ok()?;
+            rx.recv().ok()
+        }));
     }
 
     /// The reason the message box is refusing, while an admin's timeout is
@@ -3036,6 +3271,26 @@ impl AppState {
             return;
         }
 
+        // Only for those it names, so it goes another way entirely (see
+        // `src/whisper.rs`). Left in the box if it could not be sent.
+        if let Some(rest) = whisper::command(raw) {
+            if self.send_whisper(rest) {
+                self.clear_message_input();
+                self.clear_reply();
+                self.leave_typing_mode();
+            }
+            return;
+        }
+        // A mistyped command is not for everybody to read: it may well have
+        // been a whisper.
+        if raw.starts_with("!/") {
+            self.push_here(ALERT_COLOR, &tr!("There is no such command, so nothing was sent. There are !/whisper and !/clear.",
+                "Такой команды нет, ничего не отправлено. Есть !/whisper и !/clear.",
+                "Такої команди немає, нічого не надіслано. Є !/whisper і !/clear.",
+                "Ta komanda ne postoji, ništa nije poslato. Postoje !/whisper i !/clear."));
+            return;
+        }
+
         // The OOC wrapper and the quoted message are added after the check:
         // they are the app's own additions, and do not eat into what the user
         // is allowed to type (see markdown::typed_char_count). MAX_TEXT_CHARS
@@ -3129,6 +3384,19 @@ impl AppState {
             }
         };
 
+        // The quoted words of a reply call nobody.
+        if mentions::calls_everyone(markdown::split_reply(threads::split(&text).1).1) {
+            if self.is_admin() {
+                // First, so that it is there when the message comes.
+                self.send_admin_order(AdminAction::PingEveryone { mid: mid.clone() });
+            } else {
+                self.push_here(SYSTEM_COLOR, &tr!("Only an administrator can ping @everyone: nobody was pinged.",
+                    "Упомянуть @everyone может только администратор: никто не получил упоминания.",
+                    "Згадати @everyone може лише адміністратор: ніхто не отримав згадки.",
+                    "Samo administrator može da pomene @everyone: niko nije pomenut."));
+            }
+        }
+
         let _ = self.cmd_tx.send(NetCommand::SendMessage {
             profile: self.profile(),
             text,
@@ -3175,6 +3443,20 @@ fn current_time() -> String {
 /// of megabytes, and none of it may happen on the thread that is drawing the
 /// window. This is the whole of the arrangement: no channel, no polling -
 /// the answer arrives as a closure that already has the state in its hands.
+/// Whether there is any point in drawing the window.
+fn window_is_seen(ui: &AppWindow) -> bool {
+    // In the background the system takes the surface away.
+    #[cfg(target_os = "android")]
+    {
+        let _ = ui;
+        android::app().is_some_and(|app| app.native_window().is_some())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        !ui.window().is_minimized()
+    }
+}
+
 /// Runs `then` on the app state, from a timer.
 fn with_state(then: impl FnOnce(&mut AppState)) {
     // Cloned out before it is borrowed, as in `in_background`.
@@ -3484,6 +3766,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     ui.set_overlay_opacity(cfg.overlay_opacity);
     ui.set_overlay_bg(u32_to_color(cfg.overlay_bg));
     ui.set_wallpaper_visibility(cfg.wallpaper_visibility.clamp(0.0, 1.0));
+    ui.set_wallpaper_animated(cfg.wallpaper_animated);
     ui.set_message_text_size(cfg.message_text_size);
     ui.set_hide_timestamps(cfg.hide_timestamps);
     ui.set_always_on_top_setting(cfg.always_on_top);
@@ -3655,6 +3938,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         open_thread: None,
         chat_draft: String::new(),
         thread_timer: slint::Timer::default(),
+        moving_wallpaper: None,
+        playing_wallpaper: None,
         peers_model,
         groups_model,
         bookmarks_model,
@@ -3663,6 +3948,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         author_marks,
         room: None,
         peer_nicks: Vec::new(),
+        peers: Vec::new(),
+        everyone: Vec::new(),
         mentions_model,
         identity_key_hex,
         cmd_tx,
@@ -3705,7 +3992,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     state.borrow().show_language();
     state.borrow().show_news();
     state.borrow_mut().refresh_sounds();
-    in_background(wallpaper::load, |state, pixels| state.show_wallpaper(pixels));
+    in_background(wallpaper::load, |state, kept| state.show_wallpaper(kept));
 
     state.borrow_mut().push_system(tr!("Starting Internet P2P (iroh + relay)...", "Запускаем P2P-сеть (iroh + relay)...", "Запускаємо P2P-мережу (iroh + relay)...", "Pokrećemo P2P mrežu (iroh + relay)..."));
     // Says which of the two builds this is, since the difference is
@@ -4085,6 +4372,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_viewer_closed(move || state.borrow_mut().close_viewer());
     }
+    {
+        let state = state.clone();
+        ui.on_whisper_back(move |readers| state.borrow_mut().whisper_back(&readers));
+    }
     // --- threads ---
     //
     // A moment later rather than at once: both change the list the click came
@@ -4108,6 +4399,15 @@ pub fn run() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         ui.on_wallpaper_remove(move || state.borrow_mut().remove_wallpaper());
+    }
+    {
+        let state = state.clone();
+        ui.on_wallpaper_animated_toggled(move |v| {
+            let mut state = state.borrow_mut();
+            state.ui.set_wallpaper_animated(v);
+            state.play_wallpaper();
+            state.save_config();
+        });
     }
     {
         let state = state.clone();

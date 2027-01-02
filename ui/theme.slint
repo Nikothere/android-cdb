@@ -9,6 +9,8 @@ export global AppPalette {
     out property <color> offline: Palette.color-scheme == ColorScheme.dark ? #f2c879 : #a06800;
     out property <color> ooc: Palette.color-scheme == ColorScheme.dark ? #8ab4ff : #3760c9;
     out property <color> danger: Palette.color-scheme == ColorScheme.dark ? #ffb4ab : #ba1a1a;
+    // What is said to a few people only (see src/whisper.rs).
+    out property <color> whisper: Palette.color-scheme == ColorScheme.dark ? #b79cff : #6a3fc4;
     // The amber a "@nickname" naming the user is written in (see PING_COLOR
     // in src/markdown.rs), used here for the tint on the row it sits on and
     // for the "you were mentioned" bar.

@@ -4769,7 +4769,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-chat"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "android_logger",
  "anyhow",

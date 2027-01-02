@@ -43,6 +43,15 @@ pub fn answers(quote: &str, nick: &str) -> bool {
     !nick.is_empty() && starts_with_ci(quote, nick).is_some_and(|len| quote[len..].starts_with(": "))
 }
 
+/// What an administrator writes to ping the whole group.
+pub const EVERYONE: &str = "everyone";
+
+/// Whether a message calls `@everyone`. It only counts from an administrator,
+/// whose order goes with it (see `admin::AdminAction::PingEveryone`).
+pub fn calls_everyone(text: &str) -> bool {
+    find(text, &[]).iter().any(|found| same_nick(found.nick, EVERYONE))
+}
+
 /// The `` the message box is in the middle of, as `(byte offset of the
 /// `@`, what has been typed after it)`.
 ///
@@ -143,7 +152,7 @@ fn plain_nick_len(rest: &str) -> Option<usize> {
 
 /// The length of `prefix` inside `text` when `text` starts with it, case
 /// ignored. A byte length, since the two can differ once case is folded.
-fn starts_with_ci(text: &str, prefix: &str) -> Option<usize> {
+pub fn starts_with_ci(text: &str, prefix: &str) -> Option<usize> {
     let mut chars = text.char_indices();
     let mut wanted = prefix.chars().flat_map(char::to_lowercase);
     let mut len = 0;
@@ -170,6 +179,16 @@ mod tests {
 
     fn nicks(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn everyone_is_called_by_the_word_alone() {
+        for text in ["@everyone", "hey @Everyone!", "(( @everyone look ))"] {
+            assert!(calls_everyone(text), "{text}");
+        }
+        for text in ["everyone", "mail@everyone.com", "@everyones", "@every"] {
+            assert!(!calls_everyone(text), "{text}");
+        }
     }
 
     #[test]

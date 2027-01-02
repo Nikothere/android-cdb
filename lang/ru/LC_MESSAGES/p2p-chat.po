@@ -458,3 +458,6 @@ msgstr "Убрать"
 
 msgid "Wallpaper brightness:"
 msgstr "Яркость обоев:"
+
+msgid "Animate the wallpaper:"
+msgstr "Анимировать обои:"

@@ -303,6 +303,11 @@ fn markup<'a>(
     (md, body, scale, mentions_me)
 }
 
+/// Whether a line says itself how large it is to be.
+pub fn is_scaled(text: &str) -> bool {
+    text.starts_with("-#") || strip_large(text).is_some()
+}
+
 /// The text inside the big-text markers, for a line written as `$$text$$`.
 ///
 /// An empty wrapper (or one marker alone) is not big text: it is shown as

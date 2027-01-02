@@ -81,6 +81,7 @@ component ChatRow inherits Rectangle {
     // below already carries, while the other two are about this one line.
     background: root.msg.is-alert
         ? AppPalette.danger.with-alpha(0.16)
+        : root.msg.whisper != "" ? AppPalette.whisper.with-alpha(0.16)
         : (root.msg.mentions-me
             ? AppPalette.ping.with-alpha(0.14)
             : (root.msg.marked ? root.msg.mark-color.with-alpha(0.14) : transparent));
@@ -253,7 +254,7 @@ component ChatRow inherits Rectangle {
                 x: 0px;
                 y: 0px;
                 border-radius: 1px;
-                background: Palette.accent-background.with-alpha(0.75);
+                background: root.msg.whisper != "" ? AppPalette.whisper : Palette.accent-background.with-alpha(0.75);
             }
 
             quote-text := Text {
@@ -261,8 +262,8 @@ component ChatRow inherits Rectangle {
                 y: 0px;
                 width: parent.width - 2px - Metrics.gap-xs;
                 text: root.msg.quote;
-                color: Palette.foreground.with-alpha(0.5);
-                font-size: root.msg.font-size * 0.78;
+                color: root.msg.whisper != "" ? AppPalette.whisper : Palette.foreground.with-alpha(0.5);
+                font-size: root.msg.font-size * (root.msg.whisper != "" ? 0.95 : 0.78);
                 wrap: no-wrap;
                 overflow: elide;
                 vertical-alignment: top;
@@ -463,6 +464,7 @@ export component ChatTab inherits VerticalLayout {
     in-out property <int> chat-missed;
     callback open-thread(root: string);
     callback close-thread();
+    callback whisper-back(readers: string);
 
     // Whether the root allows photos in this group; there is no button for
     // them until it does.
@@ -548,6 +550,11 @@ export component ChatTab inherits VerticalLayout {
             root.unread-below = true;
             root.unread-mention = root.unread-mention || mention;
         }
+    }
+
+    // A line that is already there turned out to be for the user.
+    public function note-ping() {
+        root.unread-mention = root.unread-below;
     }
 
     // Called from Rust one frame later, once the appended row has a height.
@@ -704,6 +711,10 @@ export component ChatTab inherits VerticalLayout {
                 hide-timestamp: root.hide-timestamps;
                 available-width: list.visible-width - 2 * Metrics.gap-sm;
                 reply => {
+                    if (msg-row.whisper != "") {
+                        root.whisper-back(msg-row.whisper);
+                        return;
+                    }
                     root.reply-author = msg-row.author;
                     root.reply-text = msg-row.text;
                     input.focus();

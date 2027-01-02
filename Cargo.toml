@@ -1,6 +1,6 @@
 [package]
 name = "p2p-chat"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 build = "build.rs"
 
@@ -145,6 +145,15 @@ opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Reading a GIF again and again while it is the wallpaper (see
+# src/wallpaper.rs): here speed is worth more than size.
+[profile.release.package.gif]
+opt-level = 3
+[profile.release.package.weezl]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
 
 [patch.crates-io]
 iroh-relay = { path = "vendor/iroh-relay-0.35.0" }

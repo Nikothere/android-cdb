@@ -239,6 +239,10 @@ pub enum AdminAction {
     /// Take the Admin panel away from `target` before their certificate runs
     /// out. Root only, for the same reason.
     RevokeAdmin { target: String, reason: String },
+    /// Have the message with this id ping everybody in the group. Goes out
+    /// beside a message that says `@everyone`: anybody can write the word, and
+    /// this is what it is worth anything by.
+    PingEveryone { mid: String },
 }
 
 impl AdminAction {
@@ -246,7 +250,7 @@ impl AdminAction {
     /// message.
     pub fn target(&self) -> Option<&str> {
         match self {
-            AdminAction::DeleteMessage { .. } | AdminAction::ForceUpdate {} => None,
+            AdminAction::DeleteMessage { .. } | AdminAction::PingEveryone { .. } | AdminAction::ForceUpdate {} => None,
             AdminAction::GrantAdmin { cert } => Some(&cert.key),
             AdminAction::SetNickname { target, .. }
             | AdminAction::SetNickColor { target, .. }
@@ -390,6 +394,10 @@ pub fn action_bytes(action: &AdminAction) -> Vec<u8> {
             push_field(&mut out, nickname.as_bytes());
         }
         AdminAction::ForceUpdate {} => out.push(9),
+        AdminAction::PingEveryone { mid } => {
+            out.push(10);
+            push_field(&mut out, mid.as_bytes());
+        }
     }
     out
 }

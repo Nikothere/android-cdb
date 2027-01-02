@@ -53,6 +53,9 @@ export component SettingsTab inherits ScrollView {
     callback wallpaper-choose();
     callback wallpaper-remove();
     callback wallpaper-visibility-changed(v: float);
+    in property <bool> wallpaper-moves;
+    in property <bool> wallpaper-animated;
+    callback wallpaper-animated-toggled(v: bool);
 
     // --- Language and ping sounds (see src/i18n.rs and src/sound.rs) ---
     in property <string> language;
@@ -222,6 +225,11 @@ export component SettingsTab inherits ScrollView {
                 value: root.wallpaper-visibility * 100;
                 changed(v) => { root.wallpaper-visibility-changed(v / 100); }
             }
+        }
+        if root.has-wallpaper && root.wallpaper-moves: HorizontalLayout {
+            spacing: Metrics.gap-sm;
+            Text { text: @tr("Animate the wallpaper:"); color: Palette.foreground; vertical-alignment: center; }
+            Switch { checked: root.wallpaper-animated; toggled => { root.wallpaper-animated-toggled(self.checked); } }
         }
         if root.wallpaper-status != "": Text {
             text: root.wallpaper-status;

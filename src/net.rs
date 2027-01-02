@@ -30,6 +30,7 @@ use crate::admin::{self, AdminAction, AdminCert, Policy};
 use crate::ledger::{Ledger, ADMIN_ALPN};
 use crate::link::{Answer, Desk, Link, LINK_ALPN};
 use crate::photos::{PhotoRef, Photos, PHOTO_ALPN};
+use crate::whisper::{Inbox, Incoming, WHISPER_ALPN, Whisper};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -299,6 +300,13 @@ pub enum NetCommand {
         /// [`new_message_id`]).
         mid: String,
     },
+    /// Hand a message to these people and nobody else (see [`crate::whisper`]):
+    /// node id and nickname of each.
+    Whisper {
+        profile: Profile,
+        to: Vec<(String, String)>,
+        text: String,
+    },
     /// Give an administrative order: sign it with the admin authority's key,
     /// broadcast it to the group, and carry it out here too.
     ///
@@ -421,6 +429,17 @@ pub enum NetEvent {
     /// An administration site asks whether it belongs to this user, and whether
     /// the root has appointed it. `None` when it stopped asking.
     LinkRequested(Option<(PublicKey, bool)>),
+    /// Somebody said something to this user alone, or to a few.
+    Whispered {
+        author: String,
+        author_id: String,
+        /// Who else was told, by nickname.
+        others: Vec<String>,
+        text: String,
+        visual: PeerVisual,
+    },
+    /// Whom a whisper of ours did not reach.
+    WhisperMissed { nicknames: Vec<String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,7 +1122,9 @@ fn admin_action_is_sane(action: &AdminAction) -> bool {
         }
     }
     match action {
-        AdminAction::DeleteMessage { mid } => mid.len() <= admin::MAX_MESSAGE_ID_CHARS,
+        AdminAction::DeleteMessage { mid } | AdminAction::PingEveryone { mid } => {
+            mid.len() <= admin::MAX_MESSAGE_ID_CHARS
+        }
         AdminAction::SetNickname { nickname, .. } | AdminAction::SetHiddenNick { nickname, .. } => {
             nickname.chars().count() <= MAX_NICKNAME_CHARS
         }
@@ -1895,6 +1916,10 @@ struct ActiveNode {
     photos: Photos,
     /// Administration sites asking whose they are (see [`crate::link`]).
     desk: Desk,
+    /// Whispers that have come (see [`crate::whisper`]). Only the app takes
+    /// any. Behind a lock because the loop waits on the node for more than one
+    /// thing at a time; nobody else ever holds it.
+    whispers: tokio::sync::Mutex<Option<tokio_mpsc::Receiver<Incoming>>>,
 }
 
 struct ActiveTopic {
@@ -1910,7 +1935,10 @@ fn emit(evt_tx: &mpsc::Sender<NetEvent>, notify: &Notify, event: NetEvent) {
 }
 
 async fn bind_node(secret_key: SecretKey) -> Result<ActiveNode> {
-    bind_node_with(secret_key, |router| router).await
+    let (inbox, whispers) = Inbox::open();
+    let mut node = bind_node_with(secret_key, |router| router.accept(WHISPER_ALPN, inbox)).await?;
+    *node.whispers.get_mut() = Some(whispers);
+    Ok(node)
 }
 
 /// The same with more protocols answered: CSAP has one of its own.
@@ -1965,6 +1993,7 @@ async fn bind_node_with(
         ledger,
         photos,
         desk,
+        whispers: Default::default(),
     })
 }
 
@@ -2092,6 +2121,7 @@ enum Tick {
     RoomPeers(RoomLookup),
     Repair,
     RelayChanged,
+    Whisper(Incoming),
 }
 
 
@@ -2102,6 +2132,16 @@ async fn next_gossip_event(
         Some(t) => t.receiver.next().await,
         None => std::future::pending().await,
     }
+}
+
+async fn next_whisper(node: &Option<ActiveNode>) -> Incoming {
+    if let Some(node) = node
+        && let Some(whispers) = node.whispers.lock().await.as_mut()
+        && let Some(incoming) = whispers.recv().await
+    {
+        return incoming;
+    }
+    std::future::pending().await
 }
 
 async fn next_relay_change(node: &Option<ActiveNode>) {
@@ -2378,6 +2418,7 @@ async fn network_loop(
             _ = repair.tick() => Tick::Repair,
             _ = bootstrap.tick() => Tick::Bootstrap,
             _ = next_relay_change(&session.node) => Tick::RelayChanged,
+            incoming = next_whisper(&session.node) => Tick::Whisper(incoming),
         };
 
         match tick {
@@ -2472,6 +2513,7 @@ async fn network_loop(
                 }
             }
             Tick::RelayChanged => {}
+            Tick::Whisper(incoming) => hear_whisper(&evt_tx, &notify, &mut session, incoming),
         }
 
         // Match the bootstrap cadence to whether we actually have peers,
@@ -3100,6 +3142,13 @@ async fn handle_command(
                     notify,
                     NetEvent::SystemMessage(tr!("Could not send: {err}", "Не удалось отправить: {err}", "Не вдалося надіслати: {err}", "Slanje nije uspelo: {err}")),
                 ),
+            }
+        }
+        NetCommand::Whisper { profile, to, text } => {
+            session.profile = profile;
+            // The UI has refused it by now, and said why.
+            if !session.is_muted(&secret_key.public()) {
+                send_whisper(evt_tx, notify, session, to, text);
             }
         }
         NetCommand::RestoreTimeouts { mutes } => {
@@ -3821,6 +3870,92 @@ async fn handle_gossip(
             );
         }
     }
+}
+
+/// Somebody has whispered to this client. Held to what anything else they say
+/// is held to, and to being in the group at all.
+fn hear_whisper(evt_tx: &mpsc::Sender<NetEvent>, notify: &Notify, session: &mut Session, incoming: Incoming) {
+    let Incoming { from, whisper, taken } = incoming;
+    let here = session.topic.as_ref().is_some_and(|topic| topic.topic_id.to_string() == whisper.topic);
+    let text = sanitize_line(&whisper.text, MAX_TEXT_CHARS);
+    let welcome = here
+        && session.peers.contains(&from)
+        && !session.is_muted(&from)
+        && session.limits.allow(from, Instant::now())
+        && !text.is_empty()
+        && PhotoRef::parse(&text).is_none();
+    // Whoever sent it may have given up waiting, and is then not to be told it
+    // was read.
+    if taken.send(welcome).is_err() || !welcome {
+        return;
+    }
+    let nickname = sanitize_line(&whisper.nickname, MAX_NICKNAME_CHARS);
+    emit(
+        evt_tx,
+        notify,
+        NetEvent::Whispered {
+            author: label_for(&from, Some(&nickname)),
+            author_id: from.to_string(),
+            others: whisper
+                .others
+                .iter()
+                .take(crate::whisper::MAX_READERS)
+                .map(|nick| sanitize_line(nick, MAX_NICKNAME_CHARS))
+                .filter(|nick| !nick.is_empty())
+                .collect(),
+            text,
+            visual: PeerVisual { nick_color: whisper.nick_color & 0xFF_FFFF, role: admin::canonical_role(&whisper.role) },
+        },
+    );
+}
+
+/// Hands a whisper to its readers in the background, and says whom it did not
+/// reach.
+fn send_whisper(
+    evt_tx: &mpsc::Sender<NetEvent>,
+    notify: &Notify,
+    session: &Session,
+    to: Vec<(String, String)>,
+    text: String,
+) {
+    let Some((endpoint, _, topic, _)) = session.handles() else { return };
+    let profile = &session.profile;
+    let base = Whisper {
+        topic: topic.to_string(),
+        nickname: sanitize_line(&profile.nickname, MAX_NICKNAME_CHARS),
+        nick_color: profile.nick_color,
+        role: admin::canonical_role(&profile.role),
+        others: Vec::new(),
+        text: sanitize_line(&text, MAX_TEXT_CHARS),
+    };
+    let sending: Vec<_> = to
+        .iter()
+        .map(|(id, nick)| {
+            let others = to.iter().filter(|(other, _)| other != id).map(|(_, nick)| nick.clone()).collect();
+            let whisper = Whisper { others, ..base.clone() };
+            let (endpoint, id, nick) = (endpoint.clone(), PublicKey::from_str(id), nick.clone());
+            tokio::spawn(async move {
+                let sent = match id {
+                    Ok(id) => crate::whisper::send(&endpoint, id, &whisper).await,
+                    Err(err) => Err(err.into()),
+                };
+                sent.err().map(|err| {
+                    trace(|| format!("a whisper to {nick} was not taken: {err:#}"));
+                    nick
+                })
+            })
+        })
+        .collect();
+    let (evt_tx, notify) = (evt_tx.clone(), notify.clone());
+    tokio::spawn(async move {
+        let mut missed = Vec::new();
+        for one in sending {
+            missed.extend(one.await.ok().flatten());
+        }
+        if !missed.is_empty() {
+            emit(&evt_tx, &notify, NetEvent::WhisperMissed { nicknames: missed });
+        }
+    });
 }
 
 /// Fetches a photo in the background: from whoever sent it, or from anybody

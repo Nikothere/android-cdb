@@ -59,6 +59,9 @@ export struct MessageRow {
     photo-state: int,
     photo-width: int,
     photo-height: int,
+    // Whom an answer to a whisper goes to, as `!/whisper` takes them. Empty on
+    // everything else (see src/whisper.rs).
+    whisper: string,
     // The group the line was said in.
     room: string,
     // Whether a thread can hang on it: not on what the app wrote itself, nor
